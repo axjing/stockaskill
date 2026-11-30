@@ -24,7 +24,7 @@ def test_build_workflow_run_plan_applies_defaults_and_substitutions():
     assert payload["market"] == "US"
     assert payload["missing_params"] == []
     assert payload["steps"][0]["command"].endswith("--market US")
-    assert "scan US --top 5" in payload["steps"][1]["command"]
+    assert "screen --market US --top 5" in payload["steps"][1]["command"]
 
 
 def test_build_workflow_run_plan_marks_missing_required_params():

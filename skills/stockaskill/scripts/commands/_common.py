@@ -1,8 +1,11 @@
 """Shared constants, helpers, and imports for CLI command handlers."""
 
 import argparse
+import contextlib
+import io
+import json
 import sys
-from typing import Optional
+from typing import Iterator, Optional, TextIO
 
 from config import load_config
 
@@ -11,6 +14,29 @@ load_config()
 _DEFAULT_BADGE = "--"
 _MIN_PYTHON = (3, 10)
 _SCORE_BADGES = [(65, "##"), (35, "==")]
+_JSON_STDOUT: Optional[TextIO] = None
+
+
+def _is_json_mode(args: argparse.Namespace) -> bool:
+    """Return True when CLI was invoked with --json or --format json."""
+    return bool(getattr(args, "json", False) or getattr(args, "format", "") == "json")
+
+
+@contextlib.contextmanager
+def json_stdout_guard(enabled: bool) -> Iterator[None]:
+    """Suppress decorative stdout writes in JSON mode and preserve real stdout."""
+    global _JSON_STDOUT
+    if not enabled:
+        yield
+        return
+    prev_out = _JSON_STDOUT
+    _JSON_STDOUT = sys.stdout
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            yield
+    finally:
+        _JSON_STDOUT = prev_out
 
 
 def _require_supported_python() -> None:
@@ -103,9 +129,11 @@ def _save_report(
             verbose=not is_json_direct,
         )
         if is_json_direct:
-            import json
-
-            print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+            target = _JSON_STDOUT if _JSON_STDOUT is not None else sys.stdout
+            print(
+                json.dumps(data, indent=2, ensure_ascii=False, default=str),
+                file=target,
+            )
     if fmt in ("md", "both") and md is not None:
         save_markdown(md, name, output_dir=output_dir)
 

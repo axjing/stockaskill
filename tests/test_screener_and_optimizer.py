@@ -218,3 +218,143 @@ class TestScreenToPortfolioPipeline:
         assert parsed["market"] == "A"
         assert parsed["count"] == 1
         assert parsed["candidates"][0]["code"] == "600519"
+
+
+class TestDuckDBScreenerRealEngine:
+    """Integration tests against a real temporary DuckDB database."""
+
+    def test_excludes_st_stale_and_illiquid_stocks(self, tmp_path):
+        from datetime import datetime, timedelta
+
+        from data_engine.duckdb_engine import DuckDBEngine
+
+        engine = DuckDBEngine(str(tmp_path / "screener_test.duckdb"))
+        base = datetime(2026, 1, 1)
+        dates = [(base + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(150)]
+
+        pool_rows = [
+            {"market": "A", "code": "600519", "name": "贵州茅台", "is_active": 1},
+            {"market": "A", "code": "000001", "name": "*ST测试", "is_active": 1},
+            {"market": "A", "code": "000002", "name": "停牌股", "is_active": 1},
+            {"market": "A", "code": "000003", "name": "低流动性", "is_active": 1},
+        ]
+        engine.upsert_named("stock_pool", pool_rows, ["market", "code"])
+
+        price_rows = []
+        for idx, d in enumerate(dates):
+            px = 10.0 + idx * 0.1
+            # Active liquid stock
+            price_rows.append(
+                {
+                    "market": "A",
+                    "code": "600519",
+                    "date": d,
+                    "close": px,
+                    "amount": 50_000_000.0,
+                }
+            )
+            # ST stock
+            price_rows.append(
+                {
+                    "market": "A",
+                    "code": "000001",
+                    "date": d,
+                    "close": px * 1.2,
+                    "amount": 50_000_000.0,
+                }
+            )
+            # Stale/suspended stock (stops 25 days before latest market date)
+            if idx < len(dates) - 25:
+                price_rows.append(
+                    {
+                        "market": "A",
+                        "code": "000002",
+                        "date": d,
+                        "close": px * 1.3,
+                        "amount": 50_000_000.0,
+                    }
+                )
+            # Illiquid stock
+            price_rows.append(
+                {
+                    "market": "A",
+                    "code": "000003",
+                    "date": d,
+                    "close": px * 1.4,
+                    "amount": 1_000_000.0,
+                }
+            )
+        engine.upsert_named("daily_price", price_rows, ["market", "code", "date"])
+
+        mock_cache = MagicMock()
+        mock_cache.engine = engine
+        with patch("advisor.screener_duckdb.get_cache", return_value=mock_cache):
+            screener = DuckDBScreener()
+            res = screener.screen(market="A", preset="momentum_enhanced", top_n=10)
+            readiness = screener.get_universe_readiness(market="A")
+
+        codes = [r["code"] for r in res]
+        assert codes == ["600519"]
+        assert readiness["cached_symbols"] == 4
+        assert readiness["is_ready"] is False
+
+    def test_slsqp_optimizer_outputs_weights_oos_and_tickets(self, tmp_path):
+        from datetime import datetime, timedelta
+
+        from data_engine.duckdb_engine import DuckDBEngine
+
+        engine = DuckDBEngine(str(tmp_path / "opt_test.duckdb"))
+        base = datetime(2025, 1, 1)
+        dates = [(base + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(180)]
+
+        mock_screener = MagicMock()
+        mock_screener._get_latest_market_date.return_value = dates[-1]
+        mock_screener.screen.side_effect = [
+            [
+                {"code": f"60000{i}", "name": f"Stock{i}", "current_price": 20.0}
+                for i in range(1, 4)
+            ],
+            [
+                {"code": f"60000{i}", "name": f"Stock{i}", "current_price": 20.0}
+                for i in range(4, 7)
+            ],
+        ]
+
+        price_rows = []
+        for idx, d in enumerate(dates):
+            for i in range(1, 7):
+                # Distinct gentle upward trends with small oscillation
+                px = 20.0 * (1.0 + 0.0015 * idx + 0.005 * ((idx + i) % 3 - 1))
+                price_rows.append(
+                    {"market": "A", "code": f"60000{i}", "date": d, "close": px}
+                )
+        engine.upsert_named("daily_price", price_rows, ["market", "code", "date"])
+
+        mock_cache = MagicMock()
+        mock_cache.engine = engine
+        with (
+            patch("portfolio.target_optimizer.get_cache", return_value=mock_cache),
+            patch(
+                "portfolio.target_optimizer.DuckDBScreener",
+                return_value=mock_screener,
+            ),
+        ):
+            opt = TargetPortfolioOptimizer()
+            res = opt.optimize(
+                target_cagr=0.05,
+                max_drawdown_limit=0.10,
+                top_k=5,
+                market="A",
+                lookback_years=2,
+                capital=500000.0,
+            )
+
+        assert res["success"] is True
+        assert res["solver"] == "SLSQP"
+        assert res["performance"]["out_of_sample"] is not None
+        total_w = sum(h["target_weight"] for h in res["allocation"]["holdings"])
+        cash_r = res["allocation"]["cash_reserve_ratio"]
+        assert abs(total_w + cash_r - 1.0) < 0.02
+        assert len(res["trade_tickets"]) > 0
+        for t in res["trade_tickets"]:
+            assert t["shares"] % 100 == 0

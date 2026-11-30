@@ -21,7 +21,10 @@ def cmd_scheduler(args: argparse.Namespace) -> None:
         print(f"Running scheduled analysis for {len(watchlist)} stocks...")
         for code in watchlist:
             if is_api_limit_exhausted():
-                print(f"  [INFO] API limit reached, skipping remaining stocks.", flush=True)
+                print(
+                    "  [INFO] API limit reached, skipping remaining stocks.",
+                    flush=True,
+                )
                 break
             print(f"\n--- {code} ---")
             from commands.analyze import cmd_analyze
@@ -34,11 +37,11 @@ def cmd_scheduler(args: argparse.Namespace) -> None:
         print(f"Watching: {', '.join(watchlist)}")
 
 
-
 def cmd_cache(args: argparse.Namespace) -> None:
     """Cache management: stats, cleanup, migrate, engine."""
     action = args.action
     cache = get_cache()
+    output_dir, fmt = _cmd_output(args)
 
     if action == "stats":
         s = cache.stats()
@@ -50,6 +53,13 @@ def cmd_cache(args: argparse.Namespace) -> None:
             if tbl in ("db_size_mb", "api_calls_today"):
                 continue
             print(f"  {tbl}: {cnt}")
+        _save_report(
+            "cache_stats",
+            fmt,
+            output_dir,
+            data=s,
+            metadata={"command": "cache", "action": "stats"},
+        )
     elif action == "cleanup":
         days = getattr(args, "days", 30)
         removed = cache.cleanup(max_age_days=days)
@@ -58,10 +68,24 @@ def cmd_cache(args: argparse.Namespace) -> None:
         for tbl, cnt in removed.items():
             if cnt:
                 print(f"  {tbl}: {cnt} rows removed")
+        _save_report(
+            "cache_cleanup",
+            fmt,
+            output_dir,
+            data={"removed": removed, "total": total},
+            metadata={"command": "cache", "action": "cleanup"},
+        )
     elif action == "engine":
         engine = cfg_get("db_engine", "duckdb")
         print(f"Active storage engine: {engine}")
         print(f"Cache path: {cache.db_path}")
+        _save_report(
+            "cache_engine",
+            fmt,
+            output_dir,
+            data={"engine": engine, "db_path": str(cache.db_path)},
+            metadata={"command": "cache", "action": "engine"},
+        )
     elif action == "migrate":
         from data_engine.migrate import migrate_sqlite_to_duckdb
 
@@ -80,7 +104,6 @@ def cmd_cache(args: argparse.Namespace) -> None:
         print(f"Unknown cache action: {action}")
 
 
-
 def cmd_track(args: argparse.Namespace) -> None:
     """Manage portfolio stop-loss/take-profit tracking."""
     action = getattr(args, "action", "")
@@ -95,13 +118,16 @@ def cmd_track(args: argparse.Namespace) -> None:
         notes = getattr(args, "notes", "") or ""
 
         from tracker import start_tracking
+
         record = start_tracking(code, market, price, stop_loss, take_profit, notes)
 
         print(f"开始跟踪: {record['code']} ({record['market']})")
         print(f"  跟踪ID: {record['tracking_id']}")
         print(f"  买入价: {record['entry_price']}")
         print(f"  止损价: {record['stop_loss_price']} ({record['stop_loss_pct']:.0%})")
-        print(f"  止盈价: {record['take_profit_price']} ({record['take_profit_pct']:.0%})")
+        print(
+            f"  止盈价: {record['take_profit_price']} ({record['take_profit_pct']:.0%})"
+        )
         print(f"  日期: {record['entry_date']}")
         if notes:
             print(f"  备注: {notes}")
@@ -118,6 +144,7 @@ def cmd_track(args: argparse.Namespace) -> None:
 
     if action == "status":
         from tracker import list_trackings
+
         status_filter = getattr(args, "status", "active") or "active"
         market = getattr(args, "market", "A") or "A"
         trackings = list_trackings(status_filter)
@@ -153,6 +180,7 @@ def cmd_track(args: argparse.Namespace) -> None:
 
     if action == "check":
         from tracker import check_trackings
+
         market = getattr(args, "market", "A") or "A"
         days = getattr(args, "days", 5) or 5
 
@@ -166,7 +194,9 @@ def cmd_track(args: argparse.Namespace) -> None:
         triggered = [a for a in alerts if a.get("alert")]
         print(f"  共 {len(alerts)} 个持仓:")
         for a in alerts:
-            price_str = f"当前价={a['last_price']}" if a.get("last_price") else "价格未知"
+            price_str = (
+                f"当前价={a['last_price']}" if a.get("last_price") else "价格未知"
+            )
             pnl_str = ""
             if a.get("pnl_pct") is not None:
                 pnl_str = f" | 盈亏={a['pnl_pct']:+.2f}%"
@@ -191,6 +221,7 @@ def cmd_track(args: argparse.Namespace) -> None:
 
     if action == "close":
         from tracker import close_tracking
+
         tid = args.tracking_id
         price = getattr(args, "price", 0) or 0
         notes = getattr(args, "notes", "") or ""
@@ -209,4 +240,3 @@ def cmd_track(args: argparse.Namespace) -> None:
         return
 
     print(f"Unknown track action: {action}", file=sys.stderr)
-

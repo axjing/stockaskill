@@ -29,6 +29,7 @@ def cmd_screen(args: argparse.Namespace) -> None:
             flush=True,
         )
     screener = DuckDBScreener()
+    readiness = screener.get_universe_readiness(market=market)
     results = screener.screen(
         market=market,
         preset=preset,
@@ -38,6 +39,14 @@ def cmd_screen(args: argparse.Namespace) -> None:
     )
 
     if not is_json:
+        if not readiness.get("is_ready", False):
+            print(
+                f"  [WARN] Local DuckDB cache has only "
+                f"{readiness.get('cached_symbols', 0)} {market} symbols. "
+                f"Run 'sync scan-universe --market {market} --limit 200' "
+                "for reliable cross-sectional screening.",
+                flush=True,
+            )
         print(f"Found {len(results)} ranked candidates:")
         for idx, item in enumerate(results, start=1):
             metrics_parts = [f"{k}={v}" for k, v in item.get("metrics", {}).items()]
@@ -52,6 +61,7 @@ def cmd_screen(args: argparse.Namespace) -> None:
         "preset": preset,
         "top_n": top_n,
         "count": len(results),
+        "data_readiness": readiness,
         "candidates": results,
     }
 

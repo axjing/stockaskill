@@ -133,9 +133,9 @@ uv run python skills/stockaskill/scripts/run.py screen --market A --preset momen
 # Deep value turnaround strategy (Low PE/PB + High F-Score)
 uv run python skills/stockaskill/scripts/run.py screen --market A --preset deep_value --top 10
 
-# Custom factor weights
+# Sector and market-cap filtered screening (min 10B CNY, top 8)
 uv run python skills/stockaskill/scripts/run.py screen --market A \
-  --value-weight 0.2 --quality-weight 0.3 --momentum-weight 0.3 --growth-weight 0.2 --top 8
+  --preset deep_value --min-mcap 100 --top 8
 ```
 
 ### 2. Goal-Constrained Portfolio Optimization (`portfolio --optimize`)

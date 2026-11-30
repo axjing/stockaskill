@@ -17,21 +17,76 @@ class DuckDBScreener:
         self.cache = get_cache()
         self.engine = getattr(self.cache, "engine", None)
 
-    def _get_cutoff_date(self, market: str, lookback_days: int) -> str:
-        """Compute lookback cutoff date relative to latest available price date."""
+    def _get_latest_market_date(self, market: str) -> Optional[str]:
+        """Return latest cached trading date for a market, or None."""
         try:
-            if hasattr(self.engine, "fetchone"):
-                row = self.engine.fetchone(
-                    "SELECT MAX(date) FROM daily_price WHERE market = ?", (market,)
+            if hasattr(self.engine, "fetchall"):
+                rows = self.engine.fetchall(
+                    "SELECT MAX(date) AS max_date FROM daily_price WHERE market = ?",
+                    (market,),
                 )
-                latest = row[0] if row and isinstance(row[0], str) else None
-                if latest:
-                    base_dt = datetime.strptime(str(latest)[:10], "%Y-%m-%d")
-                    return (base_dt - timedelta(days=lookback_days)).strftime(
-                        "%Y-%m-%d"
-                    )
+                if rows and isinstance(rows, list) and isinstance(rows[0], dict):
+                    latest = rows[0].get("max_date")
+                    if isinstance(latest, str) and latest:
+                        return str(latest)[:10]
         except Exception:
             pass
+        return None
+
+    def _get_min_active_date(self, market: str, max_stale_days: int = 10) -> str:
+        """Return minimum latest_date for a symbol to be considered actively trading."""
+        latest = self._get_latest_market_date(market)
+        if latest:
+            base_dt = datetime.strptime(latest, "%Y-%m-%d")
+            return (base_dt - timedelta(days=max_stale_days)).strftime("%Y-%m-%d")
+        return (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
+
+    def get_universe_readiness(
+        self, market: str = "A", min_symbols: int = 50
+    ) -> Dict[str, Any]:
+        """Inspect local DuckDB readiness for cross-sectional screening."""
+        cached_symbols = 0
+        latest_date = ""
+        snapshot_date = ""
+        try:
+            if hasattr(self.engine, "fetchall"):
+                rows = self.engine.fetchall(
+                    "SELECT COUNT(DISTINCT code) AS cnt, MAX(date) AS max_date "
+                    "FROM daily_price WHERE market = ?",
+                    (market,),
+                )
+                if rows and isinstance(rows, list) and isinstance(rows[0], dict):
+                    cnt_val = rows[0].get("cnt", 0)
+                    if isinstance(cnt_val, (int, float)):
+                        cached_symbols = int(cnt_val)
+                    max_d = rows[0].get("max_date")
+                    if isinstance(max_d, str):
+                        latest_date = str(max_d)[:10]
+                srows = self.engine.fetchall(
+                    "SELECT MAX(trade_date) AS max_snap FROM factor_daily_snapshot "
+                    "WHERE market = ?",
+                    (market,),
+                )
+                if srows and isinstance(srows, list) and isinstance(srows[0], dict):
+                    max_snap = srows[0].get("max_snap")
+                    if isinstance(max_snap, str):
+                        snapshot_date = str(max_snap)[:10]
+        except Exception:
+            pass
+        return {
+            "market": market,
+            "cached_symbols": cached_symbols,
+            "latest_date": latest_date,
+            "snapshot_date": snapshot_date,
+            "is_ready": cached_symbols >= min_symbols,
+        }
+
+    def _get_cutoff_date(self, market: str, lookback_days: int) -> str:
+        """Compute lookback cutoff date relative to latest available price date."""
+        latest = self._get_latest_market_date(market)
+        if latest:
+            base_dt = datetime.strptime(latest, "%Y-%m-%d")
+            return (base_dt - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
         return (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
 
     def screen(
@@ -64,6 +119,16 @@ class DuckDBScreener:
                 market=market, top_n=top_n, sector=sector, min_mcap=min_mcap
             )
 
+        snapshot_results = self._try_screen_from_snapshot(
+            market=market,
+            preset=preset,
+            top_n=top_n,
+            min_mcap=min_mcap,
+            sector=sector,
+        )
+        if snapshot_results is not None:
+            return snapshot_results
+
         if preset in ("low_vol", "low_volatility"):
             return self._screen_low_vol(
                 market=market,
@@ -89,6 +154,131 @@ class DuckDBScreener:
                 lookback_days=lookback_days,
             )
 
+    def _try_screen_from_snapshot(
+        self,
+        market: str,
+        preset: str,
+        top_n: int,
+        min_mcap: float,
+        sector: Optional[str],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Use precomputed factor_daily_snapshot when fresh and populated."""
+        try:
+            if not hasattr(self.engine, "fetchall"):
+                return None
+            latest_price_date = self._get_latest_market_date(market)
+            snap_rows = self.engine.fetchall(
+                "SELECT MAX(trade_date) AS max_snap FROM factor_daily_snapshot "
+                "WHERE market = ?",
+                (market,),
+            )
+            if (
+                not snap_rows
+                or not isinstance(snap_rows[0], dict)
+                or not isinstance(snap_rows[0].get("max_snap"), str)
+            ):
+                return None
+            snap_date = str(snap_rows[0]["max_snap"])[:10]
+            if not latest_price_date or snap_date < self._get_min_active_date(
+                market, max_stale_days=3
+            ):
+                return None
+            cnt_rows = self.engine.fetchall(
+                "SELECT COUNT(*) AS cnt FROM factor_daily_snapshot "
+                "WHERE market = ? AND trade_date = ? AND is_active = 1 AND is_st = 0",
+                (market, snap_date),
+            )
+            cnt_val = (
+                cnt_rows[0].get("cnt", 0)
+                if cnt_rows and isinstance(cnt_rows[0], dict)
+                else 0
+            )
+            if not isinstance(cnt_val, (int, float)) or cnt_val < 50:
+                return None
+
+            if preset in ("low_vol", "low_volatility"):
+                score_expr = "(0.70 * fds.low_vol_score + 0.30 * fds.quality_score)"
+            elif preset in ("deep_value", "value"):
+                score_expr = "(0.60 * fds.value_score + 0.40 * fds.quality_score)"
+            else:
+                score_expr = (
+                    "(0.55 * fds.momentum_score + 0.25 * fds.low_vol_score "
+                    "+ 0.20 * fds.quality_score)"
+                )
+
+            sector_filter = "AND fds.sector = ?" if sector else ""
+            mcap_filter = "AND fds.market_cap >= ?" if min_mcap > 0 else ""
+            params: List[Any] = [market, snap_date]
+            if sector:
+                params.append(sector)
+            if min_mcap > 0:
+                params.append(min_mcap)
+            params.append(top_n)
+
+            sql = f"""
+            SELECT
+                fds.code,
+                COALESCE(NULLIF(fds.name, ''), fds.code) AS name,
+                COALESCE(fds.sector, '') AS sector,
+                COALESCE(fds.industry, '') AS industry,
+                COALESCE(fds.market_cap, 0) AS market_cap,
+                fds.trade_date AS latest_date,
+                COALESCE(dp.close, 0) AS current_price,
+                fds.ret_6m,
+                fds.vol_12m,
+                fds.pe_ttm,
+                fds.pb,
+                fds.roe,
+                fds.f_score,
+                {score_expr} AS score
+            FROM factor_daily_snapshot fds
+            LEFT JOIN daily_price dp
+                ON fds.code = dp.code
+                AND fds.market = dp.market
+                AND fds.trade_date = dp.date
+            WHERE fds.market = ?
+              AND fds.trade_date = ?
+              AND fds.is_active = 1
+              AND fds.is_st = 0
+              AND fds.is_new_listing = 0
+              AND COALESCE(dp.close, 0) > 2.0
+              {sector_filter}
+              {mcap_filter}
+            ORDER BY score DESC
+            LIMIT ?
+            """
+            raw = self.engine.fetchall(sql, tuple(params))
+            if not raw:
+                return None
+            results = []
+            for r in raw:
+                results.append(
+                    {
+                        "code": r["code"],
+                        "name": r.get("name", r["code"]),
+                        "sector": r.get("sector", ""),
+                        "industry": r.get("industry", ""),
+                        "market": market,
+                        "latest_date": r.get("latest_date", ""),
+                        "current_price": round(
+                            float(r.get("current_price", 0) or 0), 2
+                        ),
+                        "score": round(float(r.get("score", 0) or 0), 2),
+                        "source": "factor_daily_snapshot",
+                        "metrics": {
+                            "ret_6m": round(float(r.get("ret_6m", 0) or 0) * 100, 2),
+                            "vol_12m": round(float(r.get("vol_12m", 0) or 0) * 100, 2),
+                            "pe_ttm": round(float(r.get("pe_ttm", 0) or 0), 2),
+                            "pb": round(float(r.get("pb", 0) or 0), 2),
+                            "f_score": int(r.get("f_score", 0) or 0),
+                            "market_cap": round(float(r.get("market_cap", 0) or 0), 2),
+                        },
+                    }
+                )
+            return results
+        except Exception:
+            return None
+
     def _screen_momentum(
         self,
         market: str,
@@ -97,12 +287,13 @@ class DuckDBScreener:
         sector: Optional[str],
         lookback_days: int = 365,
     ) -> List[Dict[str, Any]]:
-        """Screen for high-momentum leaders with trend confirmation."""
+        """Screen for risk-adjusted skip-1M momentum leaders."""
         sector_filter = "AND sp.sector = ?" if sector else ""
         mcap_filter = "AND sp.total_market_cap >= ?" if min_mcap > 0 else ""
 
         cutoff = self._get_cutoff_date(market, max(lookback_days + 180, 540))
-        params: List[Any] = [market, cutoff]
+        min_active_date = self._get_min_active_date(market)
+        params: List[Any] = [market, cutoff, min_active_date]
         if sector:
             params.append(sector)
         if min_mcap > 0:
@@ -116,6 +307,7 @@ class DuckDBScreener:
                 dp.market,
                 dp.date,
                 dp.close,
+                dp.amount,
                 LAG(dp.close, 20) OVER (
                     PARTITION BY dp.code ORDER BY dp.date
                 ) as close_20d,
@@ -125,6 +317,10 @@ class DuckDBScreener:
                 LAG(dp.close, 120) OVER (
                     PARTITION BY dp.code ORDER BY dp.date
                 ) as close_120d,
+                AVG(dp.amount) OVER (
+                    PARTITION BY dp.code ORDER BY dp.date
+                    ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+                ) as avg_amount_20d,
                 ROW_NUMBER() OVER (
                     PARTITION BY dp.code ORDER BY dp.date DESC
                 ) as rn
@@ -140,9 +336,12 @@ class DuckDBScreener:
                 w.close_20d,
                 w.close_60d,
                 w.close_120d,
+                w.avg_amount_20d,
                 (w.close - w.close_20d) / NULLIF(w.close_20d, 0) as ret_20d,
                 (w.close - w.close_60d) / NULLIF(w.close_60d, 0) as ret_60d,
-                (w.close - w.close_120d) / NULLIF(w.close_120d, 0) as ret_120d
+                (w.close - w.close_120d) / NULLIF(w.close_120d, 0) as ret_120d,
+                (w.close_20d - w.close_120d)
+                    / NULLIF(w.close_120d, 0) as ret_120d_ex_20d
             FROM windowed w
             WHERE w.rn = 1 AND w.close > 0 AND w.close_60d > 0
         )
@@ -157,11 +356,23 @@ class DuckDBScreener:
             lr.ret_20d,
             lr.ret_60d,
             lr.ret_120d,
-            (COALESCE(lr.ret_60d, 0) * 0.6 + COALESCE(lr.ret_120d, 0) * 0.4) as score
+            (
+                COALESCE(lr.ret_120d_ex_20d, lr.ret_60d, 0) * 0.55
+                + COALESCE(lr.ret_60d, 0) * 0.45
+            ) as score
         FROM latest_ranks lr
         LEFT JOIN stock_pool sp ON lr.code = sp.code AND lr.market = sp.market
         WHERE lr.current_price > 2.0
+          AND lr.latest_date >= ?
+          AND lr.current_price > lr.close_60d
           AND (sp.is_active IS NULL OR sp.is_active = 1)
+          AND COALESCE(sp.name, '') NOT LIKE '%ST%'
+          AND COALESCE(sp.name, '') NOT LIKE '%退%'
+          AND (
+              lr.avg_amount_20d IS NULL
+              OR lr.avg_amount_20d = 0
+              OR lr.avg_amount_20d >= 20000000
+          )
           {sector_filter}
           {mcap_filter}
         ORDER BY score DESC
@@ -203,7 +414,8 @@ class DuckDBScreener:
         mcap_filter = "AND sp.total_market_cap >= ?" if min_mcap > 0 else ""
 
         cutoff = self._get_cutoff_date(market, max(lookback_days, 365))
-        params: List[Any] = [market, cutoff]
+        min_active_date = self._get_min_active_date(market)
+        params: List[Any] = [market, cutoff, min_active_date]
         if sector:
             params.append(sector)
         if min_mcap > 0:
@@ -217,6 +429,7 @@ class DuckDBScreener:
                 market,
                 date,
                 close,
+                amount,
                 (close - LAG(close) OVER (PARTITION BY code ORDER BY date))
                     / NULLIF(LAG(close) OVER (PARTITION BY code ORDER BY date), 0)
                     as daily_ret,
@@ -233,6 +446,7 @@ class DuckDBScreener:
                 MAX(date) as latest_date,
                 ARGMAX(close, date) as current_price,
                 STDDEV_POP(daily_ret) * SQRT(252) as ann_vol,
+                AVG(CASE WHEN rn <= 20 THEN amount ELSE NULL END) as avg_amount_20d,
                 COUNT(daily_ret) as trade_days
             FROM recent_prices
             WHERE rn <= 60
@@ -252,6 +466,15 @@ class DuckDBScreener:
         FROM vol_calc vc
         LEFT JOIN stock_pool sp ON vc.code = sp.code AND vc.market = sp.market
         WHERE vc.current_price > 2.0
+          AND vc.latest_date >= ?
+          AND (sp.is_active IS NULL OR sp.is_active = 1)
+          AND COALESCE(sp.name, '') NOT LIKE '%ST%'
+          AND COALESCE(sp.name, '') NOT LIKE '%退%'
+          AND (
+              vc.avg_amount_20d IS NULL
+              OR vc.avg_amount_20d = 0
+              OR vc.avg_amount_20d >= 20000000
+          )
           {sector_filter}
           {mcap_filter}
         ORDER BY vc.ann_vol ASC
@@ -292,7 +515,8 @@ class DuckDBScreener:
         mcap_filter = "AND sp.total_market_cap >= ?" if min_mcap > 0 else ""
 
         cutoff = self._get_cutoff_date(market, max(lookback_days, 180))
-        params: List[Any] = [market, cutoff]
+        min_active_date = self._get_min_active_date(market)
+        params: List[Any] = [market, cutoff, market, min_active_date]
         if sector:
             params.append(sector)
         if min_mcap > 0:
@@ -306,6 +530,10 @@ class DuckDBScreener:
                 market,
                 date as latest_date,
                 close as current_price,
+                AVG(amount) OVER (
+                    PARTITION BY code ORDER BY date
+                    ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+                ) as avg_amount_20d,
                 ROW_NUMBER() OVER (
                     PARTITION BY code ORDER BY date DESC
                 ) as rn
@@ -318,7 +546,10 @@ class DuckDBScreener:
                 market,
                 pe_ttm,
                 pb,
-                roe,
+                CASE
+                    WHEN ABS(COALESCE(roe, 0)) <= 1.5 THEN COALESCE(roe, 0) * 100.0
+                    ELSE COALESCE(roe, 0)
+                END as roe_pct,
                 dividend_yield,
                 ROW_NUMBER() OVER (
                     PARTITION BY code ORDER BY date DESC
@@ -336,17 +567,31 @@ class DuckDBScreener:
             lp.current_price,
             COALESCE(lf.pe_ttm, 0) as pe_ttm,
             COALESCE(lf.pb, 0) as pb,
-            COALESCE(lf.roe, 0) as roe,
+            COALESCE(lf.roe_pct, 0) as roe,
             COALESCE(lf.dividend_yield, 0) as dividend_yield,
-            (COALESCE(lf.roe, 0) * 100.0 - COALESCE(lf.pe_ttm, 30.0)) as score
+            (
+                (100.0 / NULLIF(lf.pe_ttm, 0))
+                + 0.5 * COALESCE(lf.roe_pct, 0)
+                - 2.0 * COALESCE(lf.pb, 0)
+            ) as score
         FROM latest_p lp
         LEFT JOIN latest_f lf
             ON lp.code = lf.code AND lp.market = lf.market AND lf.rn = 1
         LEFT JOIN stock_pool sp ON lp.code = sp.code AND lp.market = sp.market
         WHERE lp.rn = 1
           AND lp.current_price > 2.0
+          AND lp.latest_date >= ?
+          AND (sp.is_active IS NULL OR sp.is_active = 1)
+          AND COALESCE(sp.name, '') NOT LIKE '%ST%'
+          AND COALESCE(sp.name, '') NOT LIKE '%退%'
+          AND (
+              lp.avg_amount_20d IS NULL
+              OR lp.avg_amount_20d = 0
+              OR lp.avg_amount_20d >= 20000000
+          )
           AND lf.pe_ttm > 0 AND lf.pe_ttm < 40
           AND lf.pb > 0 AND lf.pb < 5
+          AND lf.roe_pct > 5
           {sector_filter}
           {mcap_filter}
         ORDER BY score DESC
@@ -368,7 +613,7 @@ class DuckDBScreener:
                     "metrics": {
                         "pe_ttm": round(float(r.get("pe_ttm", 0)), 2),
                         "pb": round(float(r.get("pb", 0)), 2),
-                        "roe": round(float(r.get("roe", 0)) * 100, 2),
+                        "roe": round(float(r.get("roe", 0) or 0), 2),
                         "dividend_yield": round(
                             float(r.get("dividend_yield", 0)) * 100, 2
                         ),

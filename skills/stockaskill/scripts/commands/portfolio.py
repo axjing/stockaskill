@@ -27,11 +27,13 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
         max_drawdown = getattr(args, "max_drawdown", 0.05)
         top_k = getattr(args, "top_k", 5)
         years = getattr(args, "years", 3)
+        capital = float(getattr(args, "capital", 1000000.0) or 1000000.0)
         if not is_json:
             print(
-                f"Optimizing portfolio (target CAGR>={target_cagr * 100:.1f}%, "
+                f"Optimizing portfolio via SLSQP "
+                f"(target CAGR>={target_cagr * 100:.1f}%, "
                 f"MaxDD<={max_drawdown * 100:.1f}%, top_k={top_k}, "
-                f"market={market})...",
+                f"capital={capital:,.0f}, market={market})...",
                 flush=True,
             )
         from portfolio.target_optimizer import TargetPortfolioOptimizer
@@ -43,6 +45,7 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
             top_k=top_k,
             market=market,
             lookback_years=years,
+            capital=capital,
         )
         perf = result.get("performance", {})
         status_text = "YES" if perf.get("target_met") else "NO (Closest Frontier)"
@@ -51,6 +54,14 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
             print(f"  Verified CAGR: {perf.get('cagr', 0) * 100:.2f}%")
             print(f"  Max Drawdown: {perf.get('max_drawdown', 0) * 100:.2f}%")
             print(f"  Sharpe Ratio: {perf.get('sharpe', 0):.2f}")
+            oos = perf.get("out_of_sample")
+            if oos:
+                print(
+                    f"  Out-of-Sample ({oos.get('days', 0)}d): "
+                    f"CAGR={oos.get('cagr', 0) * 100:.2f}%, "
+                    f"MaxDD={oos.get('max_drawdown', 0) * 100:.2f}%, "
+                    f"Sharpe={oos.get('sharpe', 0):.2f}"
+                )
             alloc = result.get("allocation", {})
             print(f"  Cash Reserve: {alloc.get('cash_reserve_ratio', 0) * 100:.1f}%")
             print("  Holdings:")
@@ -60,6 +71,15 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
                     f"weight={h['target_weight'] * 100:.1f}%, "
                     f"price={h.get('latest_price')}"
                 )
+            tickets = result.get("trade_tickets", [])
+            if tickets:
+                print("  Trade Tickets:")
+                for t in tickets:
+                    print(
+                        f"    -> {t['action']} {t['code']} {t['name']}: "
+                        f"{t['shares']} shares @ {t['price']:.2f} "
+                        f"(Amount: {t['amount']:,.0f})"
+                    )
         report_name = f"portfolio_optimize_{market}"
         _save_report(
             report_name,

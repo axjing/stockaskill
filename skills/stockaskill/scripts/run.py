@@ -40,6 +40,7 @@ def _setup_windows_encoding() -> None:
                 sys.stderr.buffer, encoding="utf-8", errors="replace"
             )
 
+
 _scripts_root = str(Path(__file__).resolve().parent)
 if _scripts_root not in sys.path:
     sys.path.insert(0, _scripts_root)
@@ -72,24 +73,17 @@ _require_supported_python()
 # The commands package re-exports all cmd_* functions for backward compatibility.
 from cli import build_parser  # noqa: E402
 from commands import (  # noqa: E402
-    cmd_alpha,
-    cmd_analyze,
     cmd_backtest,
-    cmd_backtest_enhanced,
     cmd_cache,
-    cmd_deep_diagnose,
     cmd_diagnose,
     cmd_fetch,
     cmd_market_regime,
     cmd_portfolio,
-    cmd_portfolio_enhanced,
-    cmd_refresh_scan,
     cmd_risk_alert,
     cmd_route,
-    cmd_scan,
-    cmd_screen,
     cmd_scheduler,
     cmd_scorecard,
+    cmd_screen,
     cmd_status,
     cmd_sync,
     cmd_theme_scan,
@@ -97,6 +91,7 @@ from commands import (  # noqa: E402
     cmd_track,
     cmd_workflow,
 )
+from commands._common import _is_json_mode, json_stdout_guard  # noqa: E402
 
 
 def main() -> None:
@@ -108,28 +103,31 @@ def main() -> None:
         cmd_scorecard=cmd_scorecard,
         cmd_thesis=cmd_thesis,
         cmd_theme_scan=cmd_theme_scan,
-        cmd_analyze=cmd_analyze,
         cmd_diagnose=cmd_diagnose,
-        cmd_deep_diagnose=cmd_deep_diagnose,
-        cmd_scan=cmd_scan,
         cmd_screen=cmd_screen,
-        cmd_refresh_scan=cmd_refresh_scan,
         cmd_portfolio=cmd_portfolio,
         cmd_market_regime=cmd_market_regime,
         cmd_risk_alert=cmd_risk_alert,
         cmd_fetch=cmd_fetch,
         cmd_sync=cmd_sync,
         cmd_status=cmd_status,
-        cmd_alpha=cmd_alpha,
         cmd_backtest=cmd_backtest,
-        cmd_backtest_enhanced=cmd_backtest_enhanced,
-        cmd_portfolio_enhanced=cmd_portfolio_enhanced,
         cmd_scheduler=cmd_scheduler,
         cmd_cache=cmd_cache,
         cmd_track=cmd_track,
     )
     args = parser.parse_args()
-    args.func(args)
+    is_json = _is_json_mode(args)
+    try:
+        with json_stdout_guard(is_json):
+            args.func(args)
+    except Exception as exc:
+        if is_json:
+            import json
+
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+            raise SystemExit(1) from exc
+        raise
 
 
 if __name__ == "__main__":

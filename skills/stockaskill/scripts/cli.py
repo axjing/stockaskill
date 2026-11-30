@@ -227,16 +227,8 @@ def _add_theme_scan(sub: argparse._SubParsersAction, func: Callable) -> None:
     p.set_defaults(func=func)
 
 
-def _add_analyze(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser("analyze", help="Analyze a single stock")
-    p.add_argument("code", help="Stock code")
-    p.add_argument("--market", default="A", help="Market (A/HK/US/FUND)")
-    _common_output_args(p)
-    p.set_defaults(func=func)
-
-
 def _add_diagnose(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser("diagnose", help="Deep stock diagnosis")
+    p = sub.add_parser("diagnose", help="Stock diagnosis (quick / full / deep)")
     p.add_argument("code", help="Stock code")
     p.add_argument("--market", default="A", help="Market (A/HK/US)")
     p.add_argument(
@@ -247,72 +239,6 @@ def _add_diagnose(sub: argparse._SubParsersAction, func: Callable) -> None:
             "Diagnosis detail level: quick (fundamentals+factors), "
             "full (strategy+sentiment+risk), deep (multi-scenario thesis)"
         ),
-    )
-    _common_output_args(p)
-    p.set_defaults(func=func)
-
-
-def _add_deep_diagnose(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser("deep-diagnose", help="Long-form stock deep diagnosis")
-    p.add_argument("code", help="Stock code")
-    p.add_argument("--market", default="A", help="Market (A/HK/US)")
-    _common_output_args(p)
-    p.set_defaults(func=func)
-
-
-def _add_scan(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser("scan", help="Scan market for top stocks")
-    p.add_argument("market", help="Market (A/HK/US/FUND)")
-    p.add_argument("--top", type=int, default=20, help="Number of results")
-    p.add_argument(
-        "--candidates",
-        type=int,
-        default=0,
-        help="Realtime mode only: max candidates to evaluate (0=auto)",
-    )
-    p.add_argument(
-        "--mode",
-        choices=["auto", "snapshot", "realtime", "screen"],
-        default="auto",
-        help=(
-            "Scan mode: auto (prefer snapshot, fallback to candidate realtime), "
-            "snapshot (require local snapshot), realtime (candidate subset), "
-            "screen (vectorized DuckDB screening)"
-        ),
-    )
-    p.add_argument(
-        "--preset",
-        default="momentum_enhanced",
-        help=(
-            "Screening preset when using screen mode "
-            "(momentum_enhanced, low_vol, deep_value)"
-        ),
-    )
-    p.add_argument(
-        "--refresh",
-        action="store_true",
-        help="Refresh the full-market snapshot before reading results.",
-    )
-    p.add_argument(
-        "--include-incomplete",
-        action="store_true",
-        help="Include ineligible/incomplete rows in snapshot output for debugging.",
-    )
-    _common_output_args(p)
-    p.set_defaults(func=func)
-
-
-def _add_refresh_scan(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser(
-        "refresh-scan",
-        help="Build a full-market local scan snapshot and print the latest ranking",
-    )
-    p.add_argument("market", help="Market (A/HK/US)")
-    p.add_argument("--top", type=int, default=20, help="Number of results")
-    p.add_argument(
-        "--include-incomplete",
-        action="store_true",
-        help="Include ineligible/incomplete rows in snapshot output for debugging.",
     )
     _common_output_args(p)
     p.set_defaults(func=func)
@@ -682,20 +608,6 @@ def _add_status(sub: argparse._SubParsersAction, func: Callable) -> None:
     p_pool.set_defaults(func=func)
 
 
-def _add_alpha(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser("alpha", help="Alpha momentum stock scan")
-    p.add_argument("market", default="A", nargs="?", help="Market (A/HK/US)")
-    p.add_argument("--top", type=int, default=10, help="Number of results")
-    p.add_argument(
-        "--candidates",
-        type=int,
-        default=0,
-        help="Max candidates to evaluate (0=auto)",
-    )
-    _common_output_args(p)
-    p.set_defaults(func=func)
-
-
 def _add_backtest(sub: argparse._SubParsersAction, func: Callable) -> None:
     p = sub.add_parser("backtest", help="Run Alpha Momentum backtest (2018-2026)")
     _common_output_args(p)
@@ -705,23 +617,6 @@ def _add_backtest(sub: argparse._SubParsersAction, func: Callable) -> None:
         choices=["A", "HK", "US"],
         help="Market to backtest",
     )
-    p.set_defaults(func=func)
-
-
-def _add_backtest_enhanced(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser(
-        "backtest-enhanced", help="Run Enhanced Core-Satellite backtest (2018-2026)"
-    )
-    _common_output_args(p)
-    p.set_defaults(func=func)
-
-
-def _add_portfolio_enhanced(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser(
-        "portfolio-enhanced", help="ETF(3)+Alpha Momentum Top3 = 6 positions"
-    )
-    p.add_argument("--capital", type=float, default=1000000)
-    _common_output_args(p)
     p.set_defaults(func=func)
 
 
@@ -735,9 +630,11 @@ def _add_cache(sub: argparse._SubParsersAction, func: Callable) -> None:
     p = sub.add_parser("cache", help="Cache management")
     cache_sub = p.add_subparsers(dest="action", required=True)
     p_stats = cache_sub.add_parser("stats", help="Show cache statistics")
+    _common_output_args(p_stats)
     p_stats.set_defaults(func=func)
     p_clean = cache_sub.add_parser("cleanup", help="Clean old cache entries")
     p_clean.add_argument("--days", type=int, default=30, help="Max age in days")
+    _common_output_args(p_clean)
     p_clean.set_defaults(func=func)
     p_migrate = cache_sub.add_parser(
         "migrate",
@@ -749,8 +646,10 @@ def _add_cache(sub: argparse._SubParsersAction, func: Callable) -> None:
     p_migrate.add_argument(
         "--duckdb-path", default=None, help="Destination DuckDB file path"
     )
+    _common_output_args(p_migrate)
     p_migrate.set_defaults(func=func)
     p_engine = cache_sub.add_parser("engine", help="Show the active storage engine")
+    _common_output_args(p_engine)
     p_engine.set_defaults(func=func)
 
 
@@ -817,22 +716,15 @@ def build_parser(
     cmd_scorecard,
     cmd_thesis,
     cmd_theme_scan,
-    cmd_analyze,
     cmd_diagnose,
-    cmd_deep_diagnose,
-    cmd_scan,
     cmd_screen,
-    cmd_refresh_scan,
     cmd_portfolio,
     cmd_market_regime,
     cmd_risk_alert,
     cmd_fetch,
     cmd_sync,
     cmd_status,
-    cmd_alpha,
     cmd_backtest,
-    cmd_backtest_enhanced,
-    cmd_portfolio_enhanced,
     cmd_scheduler,
     cmd_cache,
     cmd_track,
@@ -850,21 +742,14 @@ def build_parser(
     _add_scorecard(sub, cmd_scorecard)
     _add_thesis(sub, cmd_thesis)
     _add_theme_scan(sub, cmd_theme_scan)
-    _add_analyze(sub, cmd_analyze)
     _add_diagnose(sub, cmd_diagnose)
-    _add_deep_diagnose(sub, cmd_deep_diagnose)
-    _add_scan(sub, cmd_scan)
     _add_screen(sub, cmd_screen)
-    _add_refresh_scan(sub, cmd_refresh_scan)
     _add_portfolio(sub, cmd_portfolio)
     _add_market_regime(sub, cmd_market_regime)
     _add_fetch(sub, cmd_fetch)
     _add_sync(sub, cmd_sync)
     _add_status(sub, cmd_status)
-    _add_alpha(sub, cmd_alpha)
     _add_backtest(sub, cmd_backtest)
-    _add_backtest_enhanced(sub, cmd_backtest_enhanced)
-    _add_portfolio_enhanced(sub, cmd_portfolio_enhanced)
     _add_scheduler(sub, cmd_scheduler)
     _add_cache(sub, cmd_cache)
     _add_risk_alert(sub, cmd_risk_alert)

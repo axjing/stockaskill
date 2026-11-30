@@ -65,7 +65,7 @@ missing, build a local environment with `uv`:
     source "$SKILL/.venv/bin/activate"
     # On Windows:
     # "$SKILL\.venv\Scripts\activate.ps1"
-    uv pip install akshare efinance baostock pandas numpy scipy
+    uv pip install akshare efinance baostock duckdb pandas numpy scipy
 
 The skill scripts live under the skill installation directory. On most systems
 this is `~/.agents/skills/stockaskill/` (Linux/macOS) or
@@ -90,18 +90,18 @@ Map user intent to CLI parameters:
 
 | User input | Inferred command |
 |---|---|
-| "分析 600519" | `analyze 600519 --market A` |
-| "分析特斯拉" or "分析 TSLA" | `analyze TSLA --market US` |
-| "分析腾讯" or "分析 0700" | `analyze 0700 --market HK` |
-| "分析贵州茅台" | Resolve name→code from pool, then `analyze <code> --market A` |
+| "分析 600519" | `diagnose 600519 --market A --level quick` |
+| "分析特斯拉" or "分析 TSLA" | `diagnose TSLA --market US --level quick` |
+| "分析腾讯" or "分析 0700" | `diagnose 0700 --market HK --level quick` |
+| "分析贵州茅台" | Resolve name→code from pool, then `diagnose <code> --market A --level quick` |
 | "选股 动量增强" or "选股 前10" | `screen --market A --preset momentum_enhanced --top 10` |
 | "低波选股" or "防御选股" | `screen --market A --preset low_vol --top 10` |
 | "选出组合 年化8% 最大回撤5%" | `portfolio --optimize --target-cagr 0.08 --max-drawdown 0.05 --top-k 5 --market A` |
 | "选股并生成买单 资金50万" or "选股直接建仓" | `screen --market A --preset momentum_enhanced --top 5 --to-portfolio --capital 500000 --track` |
 | "增量更新 600519" | `sync update 600519 --market A` |
 | "更新交易日历" or "同步交易日" | `sync calendar --market A` |
-| "扫描港股前10" | `scan HK --top 10` |
-| "美股动量排名" | `alpha US --top <N>` |
+| "扫描港股前10" | `screen --market HK --preset momentum_enhanced --top 10` |
+| "美股动量排名" | `screen --market US --preset momentum_enhanced --top <N>` |
 | "组合 600519,000858 资金50万" | `portfolio --codes 600519,000858 --capital 500000 --market A` |
 | "检查观点" or "观点失效巡检" | `thesis check --market A` |
 | "回测" (no market specified) | `backtest --market A` (default) |
@@ -157,115 +157,81 @@ and re-warm via `fetch pool` or sync symbol <code>.
 
 ## Workflows
 
-### 1. Single stock analysis
+Core 5-step quantitative pipeline:
+**`sync` (bounded freshness) → `screen` (cross-sectional ranking) → `diagnose` (decision & risk) → `portfolio` (SLSQP / board-lot tickets) → `thesis` (post-trade monitoring)**.
+
+### 1. Single-stock diagnosis (`diagnose`)
 
 Normalize code by convention: 6xxxxx/0xxxxx/3xxxxx = A, xxxx.HK = HK, plain ticker = US.
 
-    uv run python "$SKILL/scripts/run.py" analyze <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" diagnose <code> --market <A|HK|US> --level <quick|full|deep>
 
-Output: PE/PB/ROE/Dividend, composite factor scores, strategy signal.
-
-### 2. Deep diagnosis
-
-Comprehensive BUY/SELL/HOLD with risk assessment:
-
-    uv run python "$SKILL/scripts/run.py" diagnose <code> --market <A|HK|US>
-
-JSON structure: final_decision.signal, adjusted_score, factors, strategy,
-technical, sentiment, fundamentals, risks.
+- `--level quick`: Sub-second PE/PB/ROE/Dividend, composite factor scores, strategy signal.
+- `--level full` (default): Comprehensive BUY/SELL/HOLD with 7-factor radar, technicals, sentiment, and risks.
+- `--level deep`: Long-form memo-style diagnosis with valuation percentiles, conflict matrix, and invalidation checks.
 
 Present results:
 - BUY  -> include stop-loss and take-profit references
 - SELL -> explain risk factors
 - HOLD -> explain what would need to change
 
-For long-form reports:
+### 2. Vectorized cross-sectional screening (`screen`)
 
-    uv run python "$SKILL/scripts/run.py" deep-diagnose <code> --market <A|HK|US> --format <json|md|both>
+Sub-second DuckDB screening with tradability & liquidity filters (consumes `factor_daily_snapshot` when fresh):
 
-Use `deep-diagnose` when the user wants a full memo-style diagnosis with
-decision summary, evidence, risks, invalidation, and follow-up questions.
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" screen --market <A|HK|US> --preset <momentum_enhanced|low_vol|deep_value> --top <N>
+
+Presets:
+- `momentum_enhanced`: Risk-adjusted skip-1M momentum with trend confirmation.
+- `low_vol`: Low-volatility defensive ranking.
+- `deep_value`: Earnings yield + ROE quality + PB value filter.
+
+Screen directly into an execution portfolio with 100-share board-lot tickets:
+
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" screen --market A --preset momentum_enhanced --top 5 --to-portfolio --capital 500000 --track
 
 ### 3. Workflow routing and manifests
 
 Recommend a bounded workflow for a user goal:
 
-    uv run python "$SKILL/scripts/run.py" route "<user goal description>"
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" route "<user goal description>"
 
 Inspect built-in workflow manifests:
 
-    uv run python "$SKILL/scripts/run.py" workflow list
-    uv run python "$SKILL/scripts/run.py" workflow run <workflow-name> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" workflow list
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" workflow run <workflow-name> --market <A|HK|US>
 
 Important: `workflow run` only resolves a manifest into a concrete routine. It
 does not execute shell commands or background jobs.
 
-### 4. Market scan
+### 4. Portfolio construction & SLSQP Optimization (`portfolio`)
 
-    uv run python "$SKILL/scripts/run.py" scan <market> --top <N>
-    # default mode=auto: prefer fresh snapshot, else fallback to bounded realtime
-    # Also: scan HK --top 10, scan US --top 15, scan FUND --top 20
+Outputs include **Trade Execution Orders (拟委托执行清单)** with A-share 100-share board-lot rounding and cash reserve tracking.
 
-Explicit modes:
+Goal-constrained SLSQP optimization (with 70/30 out-of-sample validation and drawdown-budgeted cash scaling):
 
-    uv run python "$SKILL/scripts/run.py" scan <market> --mode snapshot --top <N>
-    uv run python "$SKILL/scripts/run.py" scan <market> --mode realtime --top <N>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" portfolio --optimize --target-cagr 0.08 --max-drawdown 0.05 --top-k 5 --capital 500000 --market <A|HK|US>
 
-If scan returns all zeros, fall back to alpha mode:
+Fixed-codes portfolio:
 
-    uv run python "$SKILL/scripts/run.py" alpha <market> --top <N> --candidates <M>
-
-**Note**: When running ad-hoc Python one-liners or importing skill modules, ensure
-you are using the skill-local Python environment (`$SKILL/.venv/bin/python` or
-`$SKILL\.venv\Scripts\python.exe`) so that dependencies resolve correctly.
-
-### 5. Alpha momentum scan
-
-Full multi-factor ranking with thread-parallel scoring:
-
-    uv run python "$SKILL/scripts/run.py" alpha <market> --top <N> --candidates <M>
-
-Results include ranked list with scores, signals, F-Score, and BUY summary.
-Explain which factors drove top rankings (momentum + low-vol + quality ~73% combined).
-
-### 6. Portfolio construction & Trade Execution Orders
-
-Both `portfolio` and `portfolio-enhanced` follow a sync-then-cached-only flow:
-they first sync missing history/fundamentals for target symbols, then score
-from local cache. 
-
-Outputs include **Trade Execution Orders (拟委托执行清单)** with A-share 100-share board lot rounding, estimated transaction fees (commission + transfer fee), and cash reserve tracking.
-
-Standard portfolio:
-
-    uv run python "$SKILL/scripts/run.py" portfolio --codes <code1,code2,...> --capital <amount> --market <A|HK|US>
-
-Enhanced core-satellite:
-
-    uv run python "$SKILL/scripts/run.py" portfolio-enhanced --capital <amount>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" portfolio --codes <code1,code2,...> --capital <amount> --market <A|HK|US>
 
 Pre-warm portfolio data independently (optional):
 
-    uv run python "$SKILL/scripts/run.py" sync portfolio --codes <code1,code2,...> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync portfolio --codes <code1,code2,...> --market <A|HK|US>
 
-### 7. Backtest
+### 5. Backtest (`backtest`)
 
 Standard backtest (Alpha Momentum, 2018-2026):
 
-    uv run python "$SKILL/scripts/run.py" backtest
-
-Enhanced backtest (core-satellite):
-
-    uv run python "$SKILL/scripts/run.py" backtest-enhanced
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" backtest --market <A|HK|US>
 
 Backtest paths warm a bounded batch of missing symbols plus market index data.
 They do not force a full-market historical sync on every run.
 
-### 8. Fund/ETF screening
+### 6. Fund/ETF programmatic access
 
-    uv run python "$SKILL/scripts/run.py" scan FUND --top <N>
-
-For deeper programmatic access:
+For deeper programmatic ETF access:
 
     # Must prepend the scripts directory to sys.path first
     import sys, os; sys.path.insert(0, os.path.join(os.environ.get("SKILL", "."), "scripts"))
@@ -276,64 +242,54 @@ For deeper programmatic access:
 Current `FUND` behavior is ETF-first. Broad mutual-fund NAV ingestion is not a
 core supported workflow yet.
 
-### 9. Research memory and theme workflows
+### 7. Research memory and theme workflows
 
 Thesis memory & Active Invalidation Monitoring:
 
-    uv run python "$SKILL/scripts/run.py" thesis capture <code> --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" thesis check --market <A|HK|US> [--code <code>] [--auto-close]
-    uv run python "$SKILL/scripts/run.py" thesis list --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" thesis review --code <code> --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" thesis postmortem --code <code> --market <A|HK|US> --outcome <win|loss|neutral>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" thesis capture <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" thesis check --market <A|HK|US> [--code <code>] [--auto-close]
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" thesis list --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" thesis review --code <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" thesis postmortem --code <code> --market <A|HK|US> --outcome <win|loss|neutral>
 
 Use `thesis check` regularly to monitor whether active positions have broken MA20 support or hit stop-loss levels. Use `--auto-close` to automatically archive invalidated theses.
 
-Theme research:
+Theme research & Scorecards:
 
-    uv run python "$SKILL/scripts/run.py" theme-scan <keywords...> --market <A|HK|US> --top <N>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" theme-scan <keywords...> --market <A|HK|US> --top <N>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scorecard diagnose <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scorecard thesis --code <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scorecard theme <keywords...> --market <A|HK|US> --top <N>
 
-Scorecards:
+### 8. Data operations (`sync` / `status` / `cache`)
 
-    uv run python "$SKILL/scripts/run.py" scorecard diagnose <code> --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" scorecard thesis --code <code> --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" scorecard theme <keywords...> --market <A|HK|US> --top <N>
-
-Use these when the user wants a saved research trail, a review loop, or a
-structured scorecard rather than a one-off diagnosis.
-
-### 10. Data operations
-
-    uv run python "$SKILL/scripts/run.py" fetch pool               # full pool refresh
-    uv run python "$SKILL/scripts/run.py" fetch kline <code>        # single stock K-line
-    uv run python "$SKILL/scripts/run.py" fetch fundamentals <code> # single stock fundamentals
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" fetch pool               # full pool refresh
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" fetch kline <code>        # single stock K-line
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" fetch fundamentals <code> # single stock fundamentals
 
 Bounded sync and diagnostics:
 
-    uv run python "$SKILL/scripts/run.py" sync symbol <code> --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" sync watchlist --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" sync portfolio --codes <code1,...> --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" sync etf --codes <etf1,etf2,...>
-    uv run python "$SKILL/scripts/run.py" sync scan-universe --market <A|HK|US> --limit <N>
-    uv run python "$SKILL/scripts/run.py" sync check --market <A|HK|US> [--codes <c1,...>]
-    uv run python "$SKILL/scripts/run.py" sync repair --market <A|HK|US> [--codes <c1,...>] [--data-kinds history,fundamentals]
-    uv run python "$SKILL/scripts/run.py" sync snapshot --market <A|HK|US> [--codes <c1,...>] [--limit <N>]
-    uv run python "$SKILL/scripts/run.py" status data symbol <code> --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" status data watchlist --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" status data etf --codes <etf1,etf2,...>
-    uv run python "$SKILL/scripts/run.py" status data pool --market <A|HK|US>
-    uv run python "$SKILL/scripts/run.py" market-regime --market <A|HK|US>
-
-Full-market snapshot scan (builds a fresh local snapshot of all stocks):
-
-    uv run python "$SKILL/scripts/run.py" refresh-scan <market> --top <N>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync update <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync symbol <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync watchlist --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync portfolio --codes <code1,...> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync etf --codes <etf1,etf2,...>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync scan-universe --market <A|HK|US> --limit <N>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync check --market <A|HK|US> [--codes <c1,...>]
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync repair --market <A|HK|US> [--codes <c1,...>] [--data-kinds history,fundamentals]
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" sync snapshot --market <A|HK|US> [--codes <c1,...>] [--limit <N>]
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" status data symbol <code> --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" status data watchlist --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" status data pool --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" market-regime --market <A|HK|US>
 
 Operational commands:
 
-    uv run python "$SKILL/scripts/run.py" scheduler --run-now  # analyze all watchlist
-    uv run python "$SKILL/scripts/run.py" cache stats          # cache stats
-    uv run python "$SKILL/scripts/run.py" cache cleanup --days 30  # purge old entries
-    uv run python "$SKILL/scripts/run.py" cache engine         # show active engine
-    uv run python "$SKILL/scripts/run.py" cache migrate        # SQLite -> DuckDB (one-time)
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scheduler --run-now  # analyze all watchlist
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache stats          # cache stats
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache cleanup --days 30  # purge old entries
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache engine         # show active engine
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache migrate        # SQLite -> DuckDB (one-time)
 
 ## Output guidelines
 
@@ -425,7 +381,7 @@ Load only the references needed for the current task:
 - Dialogue constraints specific to this skill:
   `references/serenity-dialogue-protocol.md`
 
-Skill version: `1.5`
+Skill version: `1.6.0`
 
 ## Output file specs
 

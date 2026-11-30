@@ -133,9 +133,9 @@ uv run python skills/stockaskill/scripts/run.py screen --market A --preset momen
 # 深度价值反转选股 (低估值 + 高财务质量)
 uv run python skills/stockaskill/scripts/run.py screen --market A --preset deep_value --top 10
 
-# 自定义多因子权重选股
+# 行业与市值过滤选股（例如最低市值 100 亿，取前 8）
 uv run python skills/stockaskill/scripts/run.py screen --market A \
-  --value-weight 0.2 --quality-weight 0.3 --momentum-weight 0.3 --growth-weight 0.2 --top 8
+  --preset deep_value --min-mcap 100 --top 8
 ```
 
 ### 2. 目标约束现代组合优化与整手下单 (`portfolio --optimize`)

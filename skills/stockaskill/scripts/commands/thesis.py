@@ -65,6 +65,13 @@ def cmd_thesis(args: argparse.Namespace) -> None:
         )
         if not records:
             print("No thesis records found.")
+            _save_report(
+                "thesis_list",
+                fmt,
+                output_dir,
+                data={"records": []},
+                metadata={"command": "thesis-list", "market": market},
+            )
             return
         print(f"Thesis records ({len(records)}):")
         for idx, record in enumerate(records, 1):
@@ -202,6 +209,3 @@ def cmd_thesis(args: argparse.Namespace) -> None:
         return
 
     print(f"Unknown thesis action: {action}")
-
-
-

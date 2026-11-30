@@ -358,7 +358,7 @@ def test_cmd_theme_scan_prints_ranked_layers(capsys):
 
 
 def test_cmd_deep_diagnose_prints_conflicts_and_checks(capsys):
-    from run import cmd_deep_diagnose
+    from commands.analyze import cmd_deep_diagnose
 
     args = type(
         "Args",
@@ -804,7 +804,7 @@ def test_format_scorecard_renders_dimensions():
 
 
 def test_cmd_scan_fund_warms_etf_scope(capsys):
-    from run import cmd_scan
+    from commands.scan import cmd_scan
 
     funds = [
         {"code": "510300", "name": "沪深300ETF"},
@@ -832,7 +832,7 @@ def test_cmd_scan_fund_warms_etf_scope(capsys):
 
 
 def test_cmd_scan_prints_market_regime_summary(capsys):
-    from run import cmd_scan
+    from commands.scan import cmd_scan
 
     args = type(
         "Args",
@@ -877,7 +877,7 @@ def test_cmd_scan_prints_market_regime_summary(capsys):
 
 
 def test_cmd_scan_snapshot_reads_cached_snapshot(capsys):
-    from run import cmd_scan
+    from commands.scan import cmd_scan
 
     args = type(
         "Args",
@@ -940,7 +940,7 @@ def test_cmd_scan_snapshot_reads_cached_snapshot(capsys):
 
 
 def test_cmd_scan_refresh_triggers_snapshot_build(capsys):
-    from run import cmd_scan
+    from commands.scan import cmd_scan
 
     args = type(
         "Args",
@@ -1010,7 +1010,7 @@ def test_cmd_scan_refresh_triggers_snapshot_build(capsys):
 
 
 def test_cmd_scan_auto_falls_back_to_realtime_when_snapshot_missing(capsys):
-    from run import cmd_scan
+    from commands.scan import cmd_scan
 
     args = type(
         "Args",
@@ -1051,7 +1051,7 @@ def test_cmd_scan_auto_falls_back_to_realtime_when_snapshot_missing(capsys):
 
 
 def test_cmd_scan_realtime_uses_candidate_mode(capsys):
-    from run import cmd_scan
+    from commands.scan import cmd_scan
 
     args = type(
         "Args",
@@ -1084,7 +1084,7 @@ def test_cmd_scan_realtime_uses_candidate_mode(capsys):
 
 
 def test_cmd_scan_screen_mode(capsys):
-    from run import cmd_scan
+    from commands.scan import cmd_scan
 
     args = type(
         "Args",

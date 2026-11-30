@@ -21,7 +21,7 @@
     },
     {
       "title": "单票深度复核",
-      "command": "python stockaskill/scripts/run.py deep-diagnose {code} --market {market}",
+      "command": "python stockaskill/scripts/run.py diagnose {code} --market {market} --level deep",
       "purpose": "对高优先级候选做冲突复核和失效条件检查。",
       "artifact": "deep_diagnose_{code}_{market}.json/.md"
     },
