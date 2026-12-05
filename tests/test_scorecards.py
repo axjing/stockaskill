@@ -64,7 +64,7 @@ def test_build_theme_scorecard_uses_layers_and_checks():
     )
 
     assert scorecard["name"] == "theme_scorecard"
-    assert scorecard["dimensions"][0]["name"] == "template_fit"
+    assert scorecard["dimensions"][0]["name"] == "theme_resolution"
 
 
 def test_build_postmortem_attribution_returns_adjustments():

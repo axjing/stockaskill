@@ -188,11 +188,19 @@ def _latest_financial_as_of(cache: Any, code: str, market: str) -> str:
     """Return the latest report-period as-of date, or '' when missing."""
     if hasattr(cache, "get_financial_report"):
         report = cache.get_financial_report(code, market)
-        if report and report[0].get("report_date"):
-            return str(report[0]["report_date"]).strip()
+        if report:
+            published = str(report[0].get("publish_date", "") or "").strip()
+            if published:
+                return published
+            if report[0].get("report_date"):
+                return str(report[0]["report_date"]).strip()
     snapshot = cache.get_latest_factor_snapshot(code, market)
-    if snapshot and snapshot.get("date"):
-        return str(snapshot.get("date", "")).strip()
+    if snapshot:
+        published = str(snapshot.get("publish_date", "") or "").strip()
+        if published:
+            return published
+        if snapshot.get("date"):
+            return str(snapshot.get("date", "")).strip()
     return ""
 
 
@@ -473,7 +481,13 @@ def run_data_quality_repair(
                 if market == "FUND":
                     get_fund_nav(code, repair_days, force_refresh=True)
                 else:
-                    get_kline(code, market, days=repair_days, force_refresh=True)
+                    get_kline(
+                        code,
+                        market,
+                        days=repair_days,
+                        force_refresh=True,
+                        full_history=repair_days > 365,
+                    )
                 calls += 1
             except Exception as exc:  # noqa: BLE001 - keep going per symbol
                 errors.append(f"history: {exc}")

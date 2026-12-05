@@ -28,6 +28,8 @@ def cmd_fetch(args: argparse.Namespace) -> None:
     fetch_type = args.type
     code = getattr(args, "code", "")
     market = getattr(args, "market", "A") or "A"
+    output_dir, fmt = _cmd_output(args)
+    payload: Dict[str, Any] = {"type": fetch_type, "market": market, "code": code}
 
     if fetch_type == "pool":
         print("Refreshing stock pool (local-first)...")
@@ -42,6 +44,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         from data_engine import get_kline
 
         kline = get_kline(code, market, days=730, force_refresh=True)
+        payload["cached_days"] = len(kline)
         print(f"  Cached {len(kline)} days")
     elif fetch_type == "fundamentals":
         print(f"Fetching fundamentals for {code}...")
@@ -49,11 +52,22 @@ def cmd_fetch(args: argparse.Namespace) -> None:
 
         fund = get_fundamentals(code, market, force_refresh=True)
         if fund:
+            payload["fundamentals"] = fund
             print(f"  PE(TTM): {fund.get('pe_ttm', 'N/A')}")
         else:
+            payload["fundamentals"] = None
             print("  No data")
     else:
+        payload["error"] = f"Unknown fetch type: {fetch_type}"
         print(f"Unknown fetch type: {fetch_type}")
+
+    _save_report(
+        f"fetch_{fetch_type}",
+        fmt,
+        output_dir,
+        data=payload,
+        metadata={"command": "fetch", "type": fetch_type},
+    )
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
@@ -281,6 +295,20 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 "code": result["code"],
             }
         else:
+            explicit_codes = [
+                item.strip()
+                for item in str(getattr(args, "codes", "") or "").split(",")
+                if item.strip()
+            ]
+            if scope not in ("watchlist", "portfolio") and (
+                not explicit_codes and limit <= 0
+            ):
+                print(
+                    "Refusing unbounded full-market sync: pass an explicit code, "
+                    "--codes, or a positive --limit.",
+                    flush=True,
+                )
+                return
             if scope == "watchlist":
                 targets = cfg_get("watchlist", [])
             elif scope == "portfolio":
@@ -496,6 +524,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     status_type = args.type
     cache = get_cache()
     market = getattr(args, "market", "A") or "A"
+    output_dir, fmt = _cmd_output(args)
 
     if status_type == "symbol":
         code = normalize_code_for_market(args.code, market)
@@ -582,14 +611,28 @@ def cmd_status(args: argparse.Namespace) -> None:
             if dates:
                 print(f"  Last updated: {dates[-1]}")
                 print(f"  Oldest entry: {dates[0]}")
-        rows: List[dict] = []
+        rows = []
     else:
         print(f"Unknown status type: {status_type}")
+        _save_report(
+            "status_unknown",
+            fmt,
+            output_dir,
+            data={"status_type": status_type, "market": market},
+            metadata={"command": "status", "action": "unknown"},
+        )
         return
 
     if not rows:
         if status_type != "pool":
             print("No sync state found.")
+        _save_report(
+            f"status_{status_type}",
+            fmt,
+            output_dir,
+            data={"status_type": status_type, "market": market, "rows": []},
+            metadata={"command": "status", "action": status_type},
+        )
         return
     print(f"Sync state for {status_type} (market={market}):")
     for row in rows:
@@ -603,6 +646,14 @@ def cmd_status(args: argparse.Namespace) -> None:
         )
         if row.get("last_error"):
             print(f"    error={row['last_error']}")
+
+    _save_report(
+        f"status_{status_type}",
+        fmt,
+        output_dir,
+        data={"status_type": status_type, "market": market, "rows": rows},
+        metadata={"command": "status", "action": status_type},
+    )
 
 
 def _normalized_watchlist(market: str) -> list[str]:

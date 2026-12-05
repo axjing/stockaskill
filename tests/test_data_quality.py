@@ -313,7 +313,7 @@ class TestDataQualityRepair:
         assert row["retry_after"] in (None, "")
 
     def test_successful_history_repair_seeds_kline(self, cache):
-        def seed_history(code, market, days=0, force_refresh=False):
+        def seed_history(code, market, days=0, force_refresh=False, full_history=False):
             _seed_prices(cache, code, 250)
             return True
 

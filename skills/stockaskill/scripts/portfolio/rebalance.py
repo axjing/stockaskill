@@ -3,6 +3,7 @@
 from datetime import datetime
 from typing import Any, Dict, List
 
+from config import get as cfg_get
 from models import Portfolio
 
 
@@ -101,36 +102,57 @@ class Rebalancer:
         self,
         portfolio: Portfolio,
         new_weights: Dict[str, float],
+        prices: Dict[str, float] | None = None,
     ) -> List[Dict[str, Any]]:
-        """Generate rebalancing trades.
+        """Generate rebalancing trades for held and newly targeted names.
+
+        The candidate set is the union of current positions and target codes,
+        so new names can be added (with prices supplied via ``prices``) and
+        removed names are sold down to zero.
 
         Args:
             portfolio: Current portfolio.
-            new_weights: Target weights by stock code.
+            new_weights: Target weights by stock code (0 means exit).
+            prices: Optional price map; required for codes not yet held.
 
         Returns:
             List of trade instructions.
         """
-        trades = []
-        total_value = sum(p.shares * p.current_price for p in portfolio.positions)
+        trades: List[Dict[str, Any]] = []
+        price_map = dict(prices or {})
+        holdings = {p.code: p for p in portfolio.positions}
+        for p in portfolio.positions:
+            price_map.setdefault(p.code, p.current_price)
 
-        for pos in portfolio.positions:
-            target = new_weights.get(pos.code, 0)
-            target_value = total_value * target
-            current_value = pos.shares * pos.current_price
-            diff = target_value - current_value
+        total_value = sum(
+            p.shares * price_map.get(p.code, p.current_price)
+            for p in portfolio.positions
+        )
+        if total_value <= 0:
+            return trades
 
-            if abs(diff) > current_value * 0.01:  # >1% threshold
-                action = "BUY" if diff > 0 else "SELL"
-                shares = int(abs(diff) / max(pos.current_price, 1e-9) / 100) * 100
-                if shares > 0:
-                    trades.append(
-                        {
-                            "code": pos.code,
-                            "action": action,
-                            "shares": shares,
-                            "reason": f"{action} {abs(diff):.0f} ({target * 100:.1f}%)",
-                        }
-                    )
+        lot_size = int(cfg_get("alpha_momentum.lot_size", 100))
+        min_trade_fraction = float(cfg_get("rebalance.min_trade_fraction", 0.01))
+        for code in sorted(set(holdings) | set(new_weights)):
+            price = float(price_map.get(code, 0.0))
+            if price <= 0:
+                continue
+            target = float(new_weights.get(code, 0.0))
+            current_shares = holdings[code].shares if code in holdings else 0
+            current_value = current_shares * price
+            diff = total_value * target - current_value
+            if abs(diff) <= max(current_value, 1.0) * min_trade_fraction:
+                continue
+            action = "BUY" if diff > 0 else "SELL"
+            shares = int(abs(diff) / price / lot_size) * lot_size
+            if shares > 0:
+                trades.append(
+                    {
+                        "code": code,
+                        "action": action,
+                        "shares": shares,
+                        "reason": f"{action} {abs(diff):.0f} ({target * 100:.1f}%)",
+                    }
+                )
 
         return trades

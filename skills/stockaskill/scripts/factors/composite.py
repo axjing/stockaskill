@@ -1,10 +1,10 @@
 """Composite factor analyzer: aggregates all 7 factors + F-Score."""
 
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
 from cache import get_cache
-from config import get as cfg_get
+from config import preset_factor_weights
 from data_engine import get_fundamentals, get_kline
 from utils import safe_float
 
@@ -16,7 +16,7 @@ from factors.quality import QualityFactor
 from factors.size import SizeFactor
 from factors.value import ValueFactor
 
-_FACTORIES = [
+_FACTORIES: List[Callable[[], Factor]] = [
     ValueFactor,
     QualityFactor,
     GrowthFactor,
@@ -29,9 +29,12 @@ _FACTORIES = [
 class CompositeAnalyzer:
     """Run all factors and produce a composite score."""
 
-    def __init__(self, code: str, market: str = "A") -> None:
+    def __init__(
+        self, code: str, market: str = "A", preset: str = "momentum_enhanced"
+    ) -> None:
         self.code = code
         self.market = market
+        self.preset = preset
 
     def analyze(self, cached_only: bool = False) -> Dict[str, Any]:
         """Analyze all factors for the stock.
@@ -83,7 +86,7 @@ class CompositeAnalyzer:
     ) -> Dict[str, Any]:
         """Shared scoring implementation for live and batch workflows."""
 
-        factor_weights = cfg_get("factor_weights", {})
+        factor_weights = preset_factor_weights(self.preset)
         factor_results: Dict[str, float] = {}
         factor_details: Dict[str, Dict[str, Any]] = {}
 

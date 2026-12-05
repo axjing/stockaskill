@@ -62,6 +62,7 @@ _SCHEMA: Dict[str, str] = {
             revenue_growth DOUBLE DEFAULT 0, profit_growth DOUBLE DEFAULT 0,
             debt_ratio DOUBLE DEFAULT 0, current_ratio DOUBLE DEFAULT 0,
             eps DOUBLE DEFAULT 0, bvps DOUBLE DEFAULT 0,
+            publish_date VARCHAR DEFAULT '',
             PRIMARY KEY (market, code, date)
         )
     """,
@@ -147,9 +148,10 @@ _SCHEMA: Dict[str, str] = {
     """,
     "stock_industry": """
         CREATE TABLE IF NOT EXISTS stock_industry (
-            code VARCHAR PRIMARY KEY, sector VARCHAR DEFAULT '',
-            industry VARCHAR DEFAULT '', updated_at VARCHAR DEFAULT '',
-            market VARCHAR DEFAULT 'A'
+            code VARCHAR NOT NULL, market VARCHAR NOT NULL DEFAULT 'A',
+            sector VARCHAR DEFAULT '', industry VARCHAR DEFAULT '',
+            updated_at VARCHAR DEFAULT '',
+            PRIMARY KEY (code, market)
         )
     """,
     "market_index": """
@@ -317,8 +319,31 @@ class DuckDBEngine:
             conn = self._conn()
             for ddl in _SCHEMA.values():
                 conn.execute(ddl)
+            self._migrate_columns(conn)
             for ddl in _INDEXES.values():
                 conn.execute(ddl)
+
+    @staticmethod
+    def _migrate_columns(conn) -> None:
+        """Add columns introduced after the initial schema was created."""
+        migrations = {
+            "factor_snapshot": {"publish_date": "VARCHAR DEFAULT ''"},
+            "stock_industry": {"market": "VARCHAR DEFAULT 'A'"},
+        }
+        for table, columns in migrations.items():
+            existing = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name=?",
+                    [table],
+                ).fetchall()
+            }
+            for column, ddl_type in columns.items():
+                if column not in existing:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"
+                    )
 
     def drop_all(self, keep_schema: bool = False) -> None:
         """Drop every managed table. Used by migrate for a clean rebuild."""

@@ -43,10 +43,17 @@ def cmd_backtest(args: argparse.Namespace) -> None:
         print(f"  Max Drawdown: {mdd_val * 100:.2f}%")
         print(f"  Monthly Avg: {monthly_avg:.2f}%")
 
-        if cagr_val > 0.12:
-            print(f"  Result: ## PASS (CAGR {cagr_val * 100:.2f}% > 12% target)")
+        target_cagr = float(cfg_get("strategy_target.cagr", 0.18))
+        if cagr_val >= target_cagr:
+            print(
+                "  Result: ## PASS "
+                f"(CAGR {cagr_val * 100:.2f}% >= {target_cagr * 100:.2f}% target)"
+            )
         else:
-            print(f"  Result: !! FAIL (CAGR {cagr_val * 100:.2f}% < 12% target)")
+            print(
+                "  Result: !! FAIL "
+                f"(CAGR {cagr_val * 100:.2f}% < {target_cagr * 100:.2f}% target)"
+            )
 
         md = format_backtest_summary(result)
         _save_report(
@@ -65,41 +72,4 @@ def cmd_backtest(args: argparse.Namespace) -> None:
         import traceback
 
         traceback.print_exc()
-
-
-
-def cmd_backtest_enhanced(args: argparse.Namespace) -> None:
-    """Run Enhanced Core-Satellite backtest (2018-2026)."""
-    output_dir, fmt = _cmd_output(args)
-    print("Running Enhanced Core-Satellite backtest...")
-    try:
-        import importlib
-
-        bt = importlib.import_module("backtest_enhanced")
-        result = bt.run_backtest()
-        print(
-            f"\n  Result: CAGR={result.get('cagr', 0) * 100:.2f}%, "
-            f"Sharpe={result.get('sharpe', 0):.2f}, "
-            f"MaxDD={result.get('max_drawdown', 0) * 100:.2f}%"
-        )
-
-        md = format_backtest_summary(result)
-        _save_report(
-            "backtest_enhanced",
-            fmt,
-            output_dir,
-            data=result,
-            md=md,
-            metadata={
-                "command": "backtest-enhanced",
-                "engine": "CoreSatellite",
-            },
-        )
-    except Exception as exc:
-        print(f"Enhanced backtest failed: {exc}", file=sys.stderr)
-        import traceback
-
-        traceback.print_exc()
-
-
 

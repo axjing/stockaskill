@@ -2,6 +2,7 @@
 
 
 
+import hashlib
 import logging
 import threading
 import time
@@ -91,7 +92,14 @@ def sync_symbol_data(
 
     # called (for the "fetched" counter below).
 
-    needs_history_fetch = history_before < history_days or full_history
+    latest_cached = _latest_cached_date(history_before_rows)
+    expected_trading_day = _latest_trading_day(market)
+    stale_cache = bool(
+        latest_cached and expected_trading_day and latest_cached < expected_trading_day
+    )
+    needs_history_fetch = (
+        history_before < history_days or full_history or stale_cache
+    )
 
 
 
@@ -191,9 +199,12 @@ def sync_symbol_data(
 
     history_after = len(history_rows)
 
-    history_ready = history_after >= history_days
-
     history_covered_date = _latest_cached_date(history_rows)
+    history_ready = history_after >= history_days and (
+        not expected_trading_day
+        or not history_covered_date
+        or history_covered_date >= expected_trading_day
+    )
 
     _upsert_symbol_sync_state(
 
@@ -553,7 +564,13 @@ def sync_symbols_data(
 
     scope_type = "symbol_batch"
 
-    scope_key = f"{market}:{history_days}:{'full' if full_history else 'partial'}"
+    scope_digest = hashlib.sha1(
+        ",".join(sorted(selected_codes)).encode("utf-8")
+    ).hexdigest()[:12]
+    scope_key = (
+        f"{market}:{history_days}:{'full' if full_history else 'partial'}"
+        f":{scope_digest}"
+    )
 
     start_time = time.time()
 
@@ -721,7 +738,7 @@ def sync_symbols_data(
 
                 result = future.result()
 
-                if result:
+                if result and result.get("ready"):
 
                     _accumulate(result)
 
@@ -729,7 +746,7 @@ def sync_symbols_data(
 
             except Exception:
 
-                completed_this_run.add(code)
+                logger.warning("sync failed for %s", code, exc_info=True)
 
 
 
@@ -1123,9 +1140,13 @@ def _sync_single_etf_safe(
 
     nav_after = len(nav_rows)
 
-    nav_ready = nav_after >= history_days
-
     covered_through = _latest_cached_date(nav_rows)
+    expected_session = _latest_trading_day("FUND")
+    nav_ready = nav_after >= history_days and (
+        not expected_session
+        or not covered_through
+        or covered_through >= expected_session
+    )
 
     _upsert_symbol_sync_state(
 
@@ -1357,7 +1378,7 @@ def sync_etf_data(
 
                 result = future.result()
 
-                if result:
+                if result and result.get("ready"):
 
                     _accumulate(result)
 
@@ -1365,7 +1386,7 @@ def sync_etf_data(
 
             except Exception:
 
-                completed_this_run.add(code)
+                logger.warning("sync failed for %s", code, exc_info=True)
 
 
 

@@ -108,7 +108,7 @@ def check_trackings(
             continue
         code = t["code"]
         kline = get_kline(code, market, days=days, cached_only=True)
-        current_price = 0
+        current_price = 0.0
         if kline:
             current_price = safe_float(kline[0].get("close", 0))
 
@@ -169,7 +169,7 @@ def close_tracking(
     """
     for f in _TRACKING_DIR.glob(f"{tracking_id}_*.json"):
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
+            data: Dict[str, Any] = json.loads(f.read_text(encoding="utf-8"))
             data["status"] = "closed"
             data["exit_price"] = safe_float(exit_price)
             data["exit_date"] = datetime.now().strftime("%Y-%m-%d")

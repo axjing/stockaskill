@@ -34,7 +34,7 @@ def build_diagnosis_scorecard(report: Dict[str, Any]) -> Dict[str, Any]:
             ],
         ),
         _dimension(
-            "confidence_quality",
+            "confidence_visibility",
             float(confidence.get("score", 0.5) or 0.5) * 100,
             list(confidence.get("notes", []) or [])[:3],
         ),
@@ -62,8 +62,8 @@ def build_thesis_scorecard(record: Dict[str, Any]) -> Dict[str, Any]:
     """Build a scorecard from a thesis record."""
     dimensions = [
         _dimension(
-            "thesis_clarity",
-            _ratio_score(len(str(record.get("summary", "")).strip()), 80),
+            "thesis_summary_present",
+            100.0 if str(record.get("summary", "")).strip() else 0.0,
             [str(record.get("summary", "")).strip()[:80] or "missing_summary"],
         ),
         _dimension(
@@ -107,7 +107,7 @@ def build_theme_scorecard(report: Dict[str, Any]) -> Dict[str, Any]:
     top_candidates = sum(len(layer.get("candidates", []) or []) for layer in layers[:2])
     dimensions = [
         _dimension(
-            "template_fit",
+            "theme_resolution",
             85.0 if report.get("resolved_theme") != "custom" else 55.0,
             [f"resolved_theme={report.get('resolved_theme', 'custom')}"],
         ),
@@ -122,12 +122,12 @@ def build_theme_scorecard(report: Dict[str, Any]) -> Dict[str, Any]:
             [f"top_candidates={top_candidates}"],
         ),
         _dimension(
-            "evidence_quality",
+            "evidence_coverage",
             _theme_evidence_score(layers),
             _theme_evidence_preview(layers),
         ),
         _dimension(
-            "next_checks_quality",
+            "next_checks_count",
             _ratio_score(len(report.get("next_checks", []) or []), 3),
             list(report.get("next_checks", []) or [])[:2] or ["missing_next_checks"],
         ),
@@ -217,6 +217,7 @@ def _finalize_scorecard(
     summary = (
         f"{name}={score:.1f}/100，level={level}。"
         f" strengths={len(strengths)}，gaps={len(gaps)}。"
+        " 该分数仅衡量结构完整度，不代表内容质量或投资收益。"
     )
     return ScorecardReport(
         name=name,

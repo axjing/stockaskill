@@ -30,14 +30,14 @@ def cmd_thesis(args: argparse.Namespace) -> None:
         from advisor.diagnosis import StockDiagnosis
 
         report = StockDiagnosis(code, market).full_report()
-        record = build_thesis_record(
+        thesis = build_thesis_record(
             report,
             source="diagnose",
             thesis_status=getattr(args, "status", "active"),
             notes=str(getattr(args, "notes", "") or "").strip(),
         )
-        paths = save_thesis_record(record)
-        payload = record.to_dict()
+        paths = save_thesis_record(thesis)
+        payload = thesis.to_dict()
         print(format_thesis_summary(payload))
         print(f"  Thesis JSON: {paths['json_path']}")
         print(f"  Thesis Markdown: {paths['md_path']}")
@@ -74,15 +74,15 @@ def cmd_thesis(args: argparse.Namespace) -> None:
             )
             return
         print(f"Thesis records ({len(records)}):")
-        for idx, record in enumerate(records, 1):
+        for idx, item in enumerate(records, 1):
             print(
-                f"  {idx}. {record.get('thesis_id', '?')} "
-                f"{record.get('code', '?')} {record.get('market', '?')} "
-                f"{record.get('signal', 'HOLD')} "
-                f"score={float(record.get('score', 50) or 50):.1f} "
-                f"status={record.get('thesis_status', 'active')}"
+                f"  {idx}. {item.get('thesis_id', '?')} "
+                f"{item.get('code', '?')} {item.get('market', '?')} "
+                f"{item.get('signal', 'HOLD')} "
+                f"score={float(item.get('score', 50) or 50):.1f} "
+                f"status={item.get('thesis_status', 'active')}"
             )
-            print(f"     {record.get('summary', '')}")
+            print(f"     {item.get('summary', '')}")
         _save_report(
             "thesis_list",
             fmt,

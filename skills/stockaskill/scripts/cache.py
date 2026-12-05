@@ -6,6 +6,7 @@ DuckDB is the primary, high-performance columnar storage and analytical engine.
 import json
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from time import time
@@ -14,6 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from config import get as cfg_get
 
 logger = logging.getLogger(__name__)
+
+_LOG_ID_TTL = 10 * 365 * 24 * 3600
 
 
 class CacheManager:
@@ -24,6 +27,7 @@ class CacheManager:
 
         self.engine = get_engine(db_path)
         self.db_path = self.engine.db_path
+        self._id_lock = threading.Lock()
 
     @contextmanager
     def _conn(self):
@@ -38,15 +42,24 @@ class CacheManager:
     def _validate_kline_row(row: dict) -> bool:
         """Validate a K-line row before writing to cache.
 
-        Rejects rows with:
-        - Non-positive prices (close, open, high, low)
-        - OHLC inconsistencies (high < low, close outside range, etc.)
-        - Future dates
+        Rejects non-positive prices, OHLC inconsistencies, negative volume or
+        amount, malformed dates (including ``YYYYMMDD`` text compared as a
+        string), and future dates.
+
+        Args:
+            row: Candidate K-line row.
+
+        Returns:
+            True when the row is safe to cache.
         """
-        close = row.get("close", 0) or 0
-        open_ = row.get("open", 0) or 0
-        high = row.get("high", 0) or 0
-        low = row.get("low", 0) or 0
+        from data_engine.helpers import _safe_parse_date
+
+        close = float(row.get("close", 0) or 0)
+        open_ = float(row.get("open", 0) or 0)
+        high = float(row.get("high", 0) or 0)
+        low = float(row.get("low", 0) or 0)
+        volume = float(row.get("volume", 0) or 0)
+        amount = float(row.get("amount", 0) or 0)
         date_str = str(row.get("date", "")).strip()
 
         if close <= 0 or open_ <= 0 or high <= 0 or low <= 0:
@@ -57,9 +70,38 @@ class CacheManager:
             return False
         if open_ > high or open_ < low:
             return False
-        if date_str and date_str > datetime.now().strftime("%Y-%m-%d"):
+        if volume < 0 or amount < 0:
+            return False
+        parsed = _safe_parse_date(date_str)
+        if parsed is None:
+            return False
+        if parsed > datetime.now():
             return False
         return True
+
+    def _trading_day_cutoff(self, days: int, market: str = "A") -> str:
+        """Return a cutoff date that represents *days* trading sessions.
+
+        Uses the cached exchange calendar when available; otherwise widens the
+        calendar window with a configured factor and padding so a trading-day
+        target is never compared directly to a calendar-day window.
+        """
+        try:
+            rows = self.engine.fetchall(
+                "SELECT date FROM ("
+                "SELECT date, ROW_NUMBER() OVER (ORDER BY date DESC) AS rn "
+                "FROM trade_calendar WHERE market=? AND is_open=1"
+                ") WHERE rn=?",
+                (market, days),
+            )
+            if rows and rows[0].get("date"):
+                return str(rows[0]["date"])
+        except Exception:  # pragma: no cover - defensive calendar fallback
+            pass
+        factor = float(cfg_get("trading_day_window_factor", 1.5))
+        padding = int(cfg_get("trading_day_window_padding", 15))
+        span = int(days * factor) + padding
+        return (datetime.now() - timedelta(days=span)).strftime("%Y-%m-%d")
 
     def upsert_stock_pool(self, rows: List[Dict[str, Any]]) -> None:
         """Bulk upsert stock pool entries (v2 table only)."""
@@ -288,8 +330,16 @@ class CacheManager:
     # -- factor snapshot ----------------------------------------------------
 
     def upsert_factor_snapshot(self, rows: List[Dict[str, Any]]) -> None:
-        """Upsert fundamental snapshots (v2 table only)."""
-        v2_rows = [dict(row, market=str(row.get("market", ""))) for row in rows]
+        """Upsert fundamental snapshots with genuine availability dates."""
+        v2_rows = []
+        for row in rows:
+            normalized = dict(row)
+            normalized["market"] = str(row.get("market", ""))
+            date_value = str(row.get("date", "")).strip()
+            normalized["date"] = date_value
+            publish = str(row.get("publish_date", "") or "").strip()
+            normalized["publish_date"] = publish or date_value
+            v2_rows.append(normalized)
         self.engine.upsert(
             "factor_snapshot",
             v2_rows,
@@ -298,6 +348,7 @@ class CacheManager:
                 "market",
                 "code",
                 "date",
+                "publish_date",
                 "market_cap",
                 "pe_ttm",
                 "pe_static",
@@ -324,11 +375,16 @@ class CacheManager:
         market: str,
         as_of_date: str,
     ) -> Dict[str, Any] | None:
-        """Get the latest factor snapshot for a stock as of a specific date."""
+        """Get the latest snapshot genuinely available on or before a date.
+
+        Availability is the publish date when known, falling back to the
+        report date for legacy rows that predate the ``publish_date`` column.
+        """
         rows = self.engine.fetchall(
             "SELECT * FROM factor_snapshot "
-            "WHERE market=? AND code=? AND date<=? "
-            "ORDER BY date DESC LIMIT 1",
+            "WHERE market=? AND code=? "
+            "AND COALESCE(NULLIF(publish_date, ''), date)<=? "
+            "ORDER BY COALESCE(NULLIF(publish_date, ''), date) DESC LIMIT 1",
             (market, code, as_of_date),
         )
         return rows[0] if rows else None
@@ -338,10 +394,11 @@ class CacheManager:
         code: str,
         market: str = "A",
     ) -> Dict[str, Any] | None:
-        """Get the most recent fundamental snapshot for a stock (v2 table)."""
+        """Get the most recently published snapshot for a stock."""
         rows = self.engine.fetchall(
             "SELECT * FROM factor_snapshot "
-            "WHERE market=? AND code=? ORDER BY date DESC LIMIT 1",
+            "WHERE market=? AND code=? "
+            "ORDER BY COALESCE(NULLIF(publish_date, ''), date) DESC LIMIT 1",
             (market, code),
         )
         return rows[0] if rows else None
@@ -450,14 +507,13 @@ class CacheManager:
     # -- data quality check/repair -----------------------------------------
 
     def next_data_quality_log_id(self) -> int:
-        """Return the next audit log id (explicit ids are cross-engine safe)."""
-        return cast(
-            int,
-            self.engine.fetchval(
-                "SELECT COALESCE(MAX(id), 0) + 1 FROM data_quality_log",
-                default=1,
-            ),
-        )
+        """Allocate a unique audit id from a locked persistent counter."""
+        key = "data_quality_log_next_id"
+        with self._id_lock:
+            raw = self.kv_get_str(key)
+            next_id = int(raw) if raw and str(raw).isdigit() else 1
+            self.kv_set_str(key, str(next_id + 1), ttl=_LOG_ID_TTL)
+            return next_id
 
     def append_data_quality_log(self, entries: List[Dict[str, Any]]) -> None:
         """Insert data-quality audit rows (each entry must carry its own id)."""
@@ -698,8 +754,8 @@ class CacheManager:
         )
 
     def get_fund_nav(self, code: str, days: int = 365) -> List[Dict[str, Any]]:
-        """Get fund NAV history."""
-        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        """Get fund NAV history using a trading-day cutoff."""
+        cutoff = self._trading_day_cutoff(days, market="FUND")
         return self.engine.fetchall(
             "SELECT * FROM fund_nav WHERE code=? AND date>=? ORDER BY date DESC",
             (code, cutoff),
@@ -744,8 +800,8 @@ class CacheManager:
     def get_market_index(
         self, index_code: str, days: int = 250
     ) -> List[Dict[str, Any]]:
-        """Get market index K-line data."""
-        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        """Get market index K-line data using a trading-day cutoff."""
+        cutoff = self._trading_day_cutoff(days, market="A")
         return self.engine.fetchall(
             "SELECT * FROM market_index "
             "WHERE index_code=? AND date>=? ORDER BY date DESC",
@@ -895,18 +951,23 @@ class CacheManager:
     # -- industry mapping ---------------------------------------------------
 
     def upsert_industry(self, rows: List[Dict[str, Any]]) -> None:
-        """Upsert stock-industry mapping."""
+        """Upsert stock-industry mapping, keyed by code and market."""
+        normalized = [
+            dict(row, market=str(row.get("market", "A") or "A")) for row in rows
+        ]
         self.engine.upsert(
             "stock_industry",
-            rows,
-            id_columns=["code"],
-            columns=["code", "sector", "industry", "updated_at"],
+            normalized,
+            id_columns=["code", "market"],
+            columns=["code", "market", "sector", "industry", "updated_at"],
         )
 
-    def get_industry(self, code: str) -> Tuple[str, str]:
-        """Get (sector, industry) for a stock."""
+    def get_industry(self, code: str, market: str = "A") -> Tuple[str, str]:
+        """Get (sector, industry) for a stock in a market."""
         rows = self.engine.fetchall(
-            "SELECT sector, industry FROM stock_industry WHERE code=?", (code,)
+            "SELECT sector, industry FROM stock_industry "
+            "WHERE code=? AND market=?",
+            (code, market),
         )
         if rows:
             return (rows[0].get("sector") or "", rows[0].get("industry") or "")
@@ -966,39 +1027,29 @@ class CacheManager:
     # -- API usage tracking -------------------------------------------------
 
     def record_api_call(self, api_name: str) -> bool:
-        """Record an API call. Returns False if daily limit exceeded."""
+        """Atomically consume one quota unit; never decrement on rejection."""
         today = datetime.now().strftime("%Y-%m-%d")
-        limit = cfg_get("daily_api_limit", 500)
-        # Atomic check-and-increment: only increment if under limit
-        updated = self.engine.fetchall(
-            "UPDATE api_usage SET call_count = call_count + 1 "
-            "WHERE date=? AND api_name=? AND call_count < ? RETURNING call_count",
-            (today, api_name, limit),
-        )
-        if updated:
+        limit = int(cfg_get("daily_api_limit", 500))
+        with self.engine._write_lock:
+            count = self.engine.fetchval(
+                "SELECT call_count FROM api_usage WHERE date=? AND api_name=?",
+                (today, api_name),
+            )
+            if count is None:
+                self.engine.execute(
+                    "INSERT INTO api_usage (date, api_name, call_count) "
+                    "VALUES (?, ?, 1)",
+                    (today, api_name),
+                )
+                return True
+            if int(count) >= limit:
+                return False
+            self.engine.execute(
+                "UPDATE api_usage SET call_count = call_count + 1 "
+                "WHERE date=? AND api_name=? AND call_count < ?",
+                (today, api_name, limit),
+            )
             return True
-        # Try to insert (first call for this api today)
-        self.engine.execute(
-            "INSERT INTO api_usage (date, api_name, call_count) "
-            "VALUES (?, ?, 1) "
-            "ON CONFLICT(date, api_name) DO UPDATE SET call_count=call_count+1 "
-            "WHERE call_count < ?",
-            (today, api_name, limit),
-        )
-        count = self.engine.fetchval(
-            "SELECT call_count FROM api_usage WHERE date=? AND api_name=?",
-            (today, api_name),
-        )
-        if count is not None and int(count) < limit:
-            return True
-        # Roll back the increment if it exceeded limit
-        self.engine.execute(
-            "UPDATE api_usage SET call_count = "
-            "CASE WHEN call_count > 0 THEN call_count - 1 ELSE 0 END "
-            "WHERE date=? AND api_name=?",
-            (today, api_name),
-        )
-        return False
 
     def get_api_usage_breakdown(self) -> Dict[str, int]:
         """Return today's API call count per API name."""

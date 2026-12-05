@@ -102,7 +102,11 @@ class MarketScanner:
                 flush=True,
             )
 
-        metadata_candidates = pre_candidates[: max(metadata_limit, limit)] if limit else pre_candidates[:]
+        metadata_candidates = (
+            pre_candidates[: max(metadata_limit, limit)]
+            if limit
+            else pre_candidates[:]
+        )
         metadata_status = ensure_stock_pool_candidates_ready(
             market,
             [str(stock.get("code", "")) for stock in metadata_candidates],
@@ -164,7 +168,8 @@ class MarketScanner:
             )
             if len(candidates_with_mcap) < len(filtered):
                 print(
-                    f"  市值数据缺失: {len(filtered) - len(candidates_with_mcap)} 只排在末尾",
+                    f"  市值数据缺失: "
+                    f"{len(filtered) - len(candidates_with_mcap)} 只排在末尾",
                     flush=True,
                 )
         else:
@@ -637,8 +642,10 @@ class MarketScanner:
         )
         if fetched == 0 and status.get("still_missing_list_date", 0) == 0:
             print(
-                f"  元数据已就绪: {status.get('already_ready', requested)}/{requested} 只已有上市日期."
-                f" 完整={metadata_complete}, 部分={metadata_partial}, 未激活={inactive_count}.",
+                f"  元数据已就绪: "
+                f"{status.get('already_ready', requested)}/{requested} 只已有上市日期."
+                f" 完整={metadata_complete}, 部分={metadata_partial}, "
+                f"未激活={inactive_count}.",
                 flush=True,
             )
             return

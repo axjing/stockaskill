@@ -31,7 +31,7 @@ def build_workflow_recommendation(
             market=market,
             summary="先判断市场风险姿态，再决定是否继续扫描或建仓。",
             rationale=[
-                "市场状态会直接影响 scan、alpha 和 portfolio 的可信度。",
+                "市场状态会直接影响 screen 和 portfolio 的可信度。",
                 "当前仓库已经支持 risk budget，可作为后续仓位约束。",
             ],
             steps=[
@@ -46,8 +46,8 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="如姿态允许则进入扫描",
                     command=(
-                        "python stockaskill/scripts/run.py scan "
-                        f"{market} --top {top_n}"
+                        "python stockaskill/scripts/run.py screen "
+                        f"--market {market} --top {top_n}"
                     ),
                     purpose="在市场允许度合适时寻找候选标的。",
                 ),
@@ -103,7 +103,7 @@ def build_workflow_recommendation(
             summary="对单票先补齐本地数据，再做分析与诊断。",
             rationale=[
                 "单票路径最依赖 symbol 级历史与基本面覆盖。",
-                "先 analyze 再 diagnose，能兼顾因子视角与冲突表达。",
+                "先用 diagnose quick，再用 diagnose deep，能兼顾因子视角与冲突表达。",
             ],
             steps=[
                 WorkflowStep(
@@ -117,8 +117,8 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="基础分析",
                     command=(
-                        "python stockaskill/scripts/run.py analyze "
-                        f"{normalized_code} --market {market}"
+                        "python stockaskill/scripts/run.py diagnose "
+                        f"{normalized_code} --market {market} --level quick"
                     ),
                     purpose="查看估值、因子与策略聚合结果。",
                 ),
@@ -199,7 +199,7 @@ def build_workflow_recommendation(
                     purpose="生成受市场姿态约束的组合结果。",
                 ),
             ],
-            notes=["如尚无候选代码，可先执行 scan 或 alpha。"],
+            notes=["如尚无候选代码，可先执行 screen。"],
         )
 
     if intent == "sync_data":
@@ -267,7 +267,7 @@ def build_workflow_recommendation(
         market=market,
         summary="找机会的默认路径是先看市场，再扫描，再对候选做深度诊断。",
         rationale=[
-            "scan 适合先拉出候选池，alpha 适合再做更强的排序压缩。",
+            "screen 的不同 preset 适合先拉出候选池，再做另一种风格的排序对照。",
             "先做 market-regime 可以避免在弱市里直接扩大风险暴露。",
         ],
         steps=[
@@ -282,18 +282,18 @@ def build_workflow_recommendation(
             WorkflowStep(
                 title="候选扫描",
                 command=(
-                    "python stockaskill/scripts/run.py scan "
-                    f"{market} --top {top_n}"
+                    "python stockaskill/scripts/run.py screen "
+                    f"--market {market} --top {top_n} --preset momentum_enhanced"
                 ),
                 purpose="快速拉出可读候选列表。",
             ),
             WorkflowStep(
                 title="进一步排序",
                 command=(
-                    "python stockaskill/scripts/run.py alpha "
-                    f"{market} --top {min(top_n, 10)}"
+                    "python stockaskill/scripts/run.py screen "
+                    f"--market {market} --top {min(top_n, 10)} --preset deep_value"
                 ),
-                purpose="用 alpha momentum 进一步压缩候选池。",
+                purpose="用价值风格做第二种排序对照。",
             ),
             WorkflowStep(
                 title="逐票深度诊断",
@@ -304,5 +304,5 @@ def build_workflow_recommendation(
                 purpose="检查 bull/bear、confidence 与失效条件。",
             ),
         ],
-        notes=["主题研究模式尚未独立实现，当前先走 scan/alpha 主路径。"],
+        notes=["主题研究模式尚未独立实现，当前先走 screen 主路径。"],
     )

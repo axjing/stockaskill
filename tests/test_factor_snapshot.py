@@ -74,8 +74,15 @@ def _build(cache, codes=None, funds=None, klines=None, pool=None):
         )
         stack.enter_context(
             patch(
-                "data_engine.daily_snapshot.get_fundamentals",
-                side_effect=lambda code, market, cached_only=False: funds.get(code, {}),
+                "data_engine.daily_snapshot._latest_trading_day",
+                return_value=_TODAY,
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                type(cache),
+                "get_factor_snapshot_as_of",
+                side_effect=lambda code, market, as_of_date: funds.get(code, {}),
             )
         )
         stack.enter_context(

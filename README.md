@@ -194,14 +194,14 @@ uv run python skills/stockaskill/scripts/run.py sync repair --market A --codes 6
 ```bash
 # Capture entry thesis and rationale
 uv run python skills/stockaskill/scripts/run.py thesis capture 600519 --market A \
-  --notes "Low volatility blue chip; dividend yield > 3.5%" --catalyst "Steady earnings growth"
+  --notes "Low volatility blue chip; dividend yield > 3.5%; catalyst: steady earnings growth"
 
 # Daily portfolio risk monitoring & trailing stop alerts
 uv run python skills/stockaskill/scripts/run.py risk-alert --market A
 
 # Trade exit postmortem and attribution
 uv run python skills/stockaskill/scripts/run.py thesis postmortem --code 600519 --market A \
-  --outcome win --return-pct 15.2 --notes "Exited at target resistance level"
+  --outcome win --notes "Exited at target resistance level (+15.2%)"
 ```
 
 ---

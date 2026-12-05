@@ -355,8 +355,7 @@ sequenceDiagram
 ```bash
 uv run python skills/stockaskill/scripts/run.py thesis capture 600519 \
   --market A \
-  --notes "低波动蓝筹配置，股息率 > 3.5%，等待估值修复" \
-  --catalyst "三季报业绩稳定增长"
+  --notes "低波动蓝筹配置，股息率 > 3.5%，等待估值修复；催化：三季报业绩稳定增长"
 ```
 
 ### 8.2 仓位巡检与动态风控预警 (`risk-alert`)
@@ -379,8 +378,7 @@ uv run python skills/stockaskill/scripts/run.py thesis postmortem \
   --code 600519 \
   --market A \
   --outcome win \
-  --return-pct 15.2 \
-  --notes "达到目标盈利位止盈平仓"
+  --notes "达到目标盈利位止盈平仓（+15.2%）"
 ```
 
 ---
@@ -402,16 +400,23 @@ uv run python skills/stockaskill/scripts/run.py screen --market A --preset low_v
 {
   "market": "A",
   "preset": "low_vol",
-  "total_screened": 5421,
-  "top_count": 3,
-  "stocks": [
+  "top_n": 3,
+  "count": 3,
+  "data_readiness": {
+    "market": "A",
+    "cached_symbols": 5421,
+    "latest_date": "2026-12-01",
+    "snapshot_date": "2026-12-01",
+    "is_ready": true
+  },
+  "candidates": [
     {
       "code": "600036",
       "name": "招商银行",
-      "composite_score": 0.884,
-      "volatility_score": 0.92,
-      "pe": 5.8,
-      "pb": 0.72
+      "score": 88.4,
+      "current_price": 38.2,
+      "source": "factor_daily_snapshot",
+      "metrics": {"ret_6m": 4.2, "vol_12m": 12.1, "pe_ttm": 5.8}
     }
   ]
 }

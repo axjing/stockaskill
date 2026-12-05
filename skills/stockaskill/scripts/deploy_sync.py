@@ -1,4 +1,4 @@
-"""Sync development changes to the deployment directory.
+r"""Sync development changes to the deployment directory.
 
 Copies scripts/ from the dev location (D:\CODE\stockaskill\skills\stockaskill)
 to the skill deployment location (%USERPROFILE%\.agents\skills\stockaskill).
@@ -6,7 +6,6 @@ to the skill deployment location (%USERPROFILE%\.agents\skills\stockaskill).
 
 import os
 import shutil
-import sys
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEPLOY_DIR = os.path.join(os.path.expanduser("~"), ".agents", "skills", "stockaskill")

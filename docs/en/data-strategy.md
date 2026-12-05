@@ -1,6 +1,6 @@
 # DuckDB Local-First & Dynamic Incremental Sync Specification
 
-> **Version**: 2.1.0  
+> **Version**: 1.6.0  
 > **Primary Storage Engine**: DuckDB (`quant_cache.duckdb`)  
 > **Cold Archive**: SQLite (`quant_cache.db`, untouched read-only archive)
 

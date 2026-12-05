@@ -55,4 +55,4 @@ class SentimentAggregator:
     def _compute_sentiment(self) -> float:
         """Compute overall sentiment score [0, 1]."""
         report = self.get_sentiment_report()
-        return report["overall_score"]
+        return float(report["overall_score"])

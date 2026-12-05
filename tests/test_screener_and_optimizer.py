@@ -124,7 +124,9 @@ class TestTargetPortfolioOptimizer:
         )
         assert res["success"] is True
         assert len(res["allocation"]["holdings"]) == 5
-        assert res["performance"]["cagr"] > 0
+        assert res["performance"]["in_sample_cagr"] > 0
+        assert "oos_cagr" in res["performance"]
+        assert "feasible" in res["performance"]
 
 
 class TestScreenToPortfolioPipeline:

@@ -85,14 +85,14 @@ class PortfolioBuilder:
     def build(
         self,
         method: str = "signal",
-        position_method: str = "kelly",
+        position_method: str = "score",
         capital_fraction: float = 1.0,
     ) -> Portfolio:
         """Build the portfolio.
 
         Args:
             method: Allocation method ('equal', 'signal', 'risk_parity').
-            position_method: Position sizing ('kelly', 'fixed').
+            position_method: Position sizing ('score'/'fixed' score-based rule).
             capital_fraction: Fraction of total capital to deploy.
 
         Returns:
@@ -194,8 +194,9 @@ class PortfolioBuilder:
         return weights
 
     def _simulate_returns(self, positions: List[Position]) -> List[float]:
-        """Simulate portfolio returns from individual stock K-lines."""
-        all_returns: Dict[str, List[float]] = {}
+        """Simulate portfolio returns using each position's computed weight."""
+        returns_by_code: Dict[str, List[float]] = {}
+        weights_by_code: Dict[str, float] = {}
         for pos in positions:
             kline = get_kline(pos.code, pos.market, days=60)
             if len(kline) >= 2:
@@ -203,18 +204,20 @@ class PortfolioBuilder:
                 closes = [c for c in closes if c > 0]
                 if len(closes) >= 2:
                     returns = np.diff(np.array(closes)) / np.array(closes[:-1])
-                    all_returns[pos.code] = returns.tolist()
+                    returns_by_code[pos.code] = returns.tolist()
+                    weights_by_code[pos.code] = float(pos.weight)
 
-        if not all_returns:
+        if not returns_by_code:
             return []
 
-        # Equal-weighted portfolio return
-        codes = list(all_returns.keys())
-        min_len = min(len(all_returns[c]) for c in codes)
+        codes = list(returns_by_code.keys())
+        min_len = min(len(returns_by_code[c]) for c in codes)
         portfolio_returns = []
         for i in range(min_len):
-            daily_return = sum(all_returns[c][i] for c in codes) / len(codes)
-            portfolio_returns.append(daily_return)
+            daily_return = sum(
+                weights_by_code[c] * returns_by_code[c][i] for c in codes
+            )
+            portfolio_returns.append(float(daily_return))
 
         return portfolio_returns
 

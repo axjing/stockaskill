@@ -7,7 +7,7 @@ logic across get_kline, get_fund_nav, get_market_index, and get_fundamentals.
 import logging
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from config import get as cfg_get
 from data_engine.config import _cold_start_date
@@ -25,6 +25,11 @@ def _safe_parse_date(s: str) -> Optional[datetime]:
         except ValueError:
             continue
     return None
+
+
+def _parse_date_or_now(value: str) -> datetime:
+    """Parse a date string, falling back to the current time when malformed."""
+    return _safe_parse_date(str(value)) or datetime.now()
 
 
 def _latest_date(rows: List[Dict[str, Any]], field: str = "date") -> str:
@@ -45,6 +50,8 @@ def _earliest_date(rows: List[Dict[str, Any]], field: str = "date") -> str:
 class IncrementalCacheFetcher(ABC):
     """Base class that encodes the incremental cache-fetch lifecycle.
 
+    Subclasses set ``code`` and ``market`` in their constructors.
+
     Subclass and override the abstract methods to wire in cache reads,
     cache writes, and the upstream fetch function.
 
@@ -57,6 +64,9 @@ class IncrementalCacheFetcher(ABC):
         6. read_cached() again â?return updated rows
         7. On fetch failure â?fall back to original cached rows
     """
+
+    code: str = ""
+    market: str = "A"
 
     @abstractmethod
     def read_cached(self) -> List[Dict[str, Any]]:
@@ -72,6 +82,35 @@ class IncrementalCacheFetcher(ABC):
     def fetch(self, start: str, end: str) -> List[Dict[str, Any]]:
         """Fetch new data from upstream for [start, end]. Return empty on failure."""
         ...
+
+    def _listing_start(self, baseline: str) -> str:
+        """Return the later of the market baseline and the symbol listing date."""
+        try:
+            from data_engine.pool import get_stock_pool
+
+            pool_row = next(
+                (
+                    row
+                    for row in get_stock_pool(self._market())
+                    if str(row.get("code", "")) == self.code
+                ),
+                {},
+            )
+            list_date = str(pool_row.get("list_date", "") or "")[:10]
+            if list_date > baseline:
+                return list_date
+        except Exception:  # pragma: no cover - metadata is best-effort
+            pass
+        return baseline
+
+    def _trading_cutoff(self, days: int) -> str:
+        """Return a cutoff representing *days* exchange sessions."""
+        try:
+            from cache import get_cache
+
+            return get_cache()._trading_day_cutoff(days, market=self._market())
+        except Exception:  # pragma: no cover - cache is normally available
+            return self._trading_cutoff(days)
 
     def is_cache_fresh(
         self,
@@ -125,11 +164,11 @@ class IncrementalCacheFetcher(ABC):
                 if latest_dt:
                     start = _date_str(latest_dt - timedelta(days=padding))
                 else:
-                    start = _date_str(datetime.now() - timedelta(days=days + 30))
+                    start = self._trading_cutoff(days)
             else:
-                start = _date_str(datetime.now() - timedelta(days=days + 30))
+                start = self._trading_cutoff(days)
         else:
-            start = _date_str(datetime.now() - timedelta(days=days + 30))
+            start = self._trading_cutoff(days)
 
         return start, today_str
 
@@ -150,7 +189,9 @@ class IncrementalCacheFetcher(ABC):
             target_start = f"{target_start[:4]}-{target_start[4:6]}-{target_start[6:8]}"
         # Allow 14-day padding for cold start to account for weekends/holidays
         # at the beginning of the cold start year.
-        _cold_start_end = _date_str(_safe_parse_date(target_start) + timedelta(days=14))
+        _cold_start_end = _date_str(
+            _parse_date_or_now(target_start) + timedelta(days=14)
+        )
 
         if not cached:
             return target_start, today_str
@@ -178,7 +219,7 @@ class IncrementalCacheFetcher(ABC):
                 # If significant gaps exist, fetch full range to backfill.
                 return target_start, _date_str(early_dt + timedelta(days=3))
             return target_start, _date_str(
-                _safe_parse_date(local_earliest) + timedelta(days=3)
+                _parse_date_or_now(local_earliest) + timedelta(days=3)
             )
         elif needs_early:
             early_dt = _safe_parse_date(local_earliest)
@@ -301,12 +342,20 @@ class KlineFetcher(IncrementalCacheFetcher):
         if len(target_start) == 8 and target_start.isdigit():
             target_start = f"{target_start[:4]}-{target_start[4:6]}-{target_start[6:8]}"
         # Allow 14-day padding for cold start to account for weekends/holidays.
-        _cold_start_end = _date_str(_safe_parse_date(target_start) + timedelta(days=14))
+        _cold_start_end = _date_str(
+            _parse_date_or_now(target_start) + timedelta(days=14)
+        )
         if latest != today_str:
             return False
 
+        # A symbol listed after the market cold start can never have rows
+        # before its listing date; do not re-fetch history that cannot exist.
+        effective_start = self._listing_start(target_start)
+        effective_end = _date_str(
+            _parse_date_or_now(effective_start) + timedelta(days=14)
+        )
         earliest = cache.get_earliest_date(self.code, market=self.market)
-        if not earliest or earliest > _cold_start_end:
+        if not earliest or earliest > max(_cold_start_end, effective_end):
             return False
 
         # Check for gaps using trade_calendar
@@ -365,9 +414,9 @@ class KlineFetcher(IncrementalCacheFetcher):
             if latest_dt:
                 start = _date_str(latest_dt - timedelta(days=padding))
             else:
-                start = _date_str(datetime.now() - timedelta(days=days + 30))
+                start = self._trading_cutoff(days)
         else:
-            start = _date_str(datetime.now() - timedelta(days=days + 30))
+            start = self._trading_cutoff(days)
 
         return start, today_str
 
@@ -382,8 +431,11 @@ class KlineFetcher(IncrementalCacheFetcher):
         # Normalize to YYYY-MM-DD for consistent comparison with DB dates.
         if len(target_start) == 8 and target_start.isdigit():
             target_start = f"{target_start[:4]}-{target_start[4:6]}-{target_start[6:8]}"
+        target_start = self._listing_start(target_start)
         # Allow 14-day padding for cold start to account for weekends/holidays.
-        _cold_start_end = _date_str(_safe_parse_date(target_start) + timedelta(days=14))
+        _cold_start_end = _date_str(
+            _parse_date_or_now(target_start) + timedelta(days=14)
+        )
 
         if not cached:
             return target_start, today_str
@@ -489,19 +541,33 @@ class FundNavFetcher(IncrementalCacheFetcher):
 
         try:
             with _akshare_lock:
-                df = ak.fund_etf_fund_info_em(fund=self.code)
+                try:
+                    df = ak.fund_etf_fund_info_em(
+                        fund=self.code, start_date=start, end_date=end
+                    )
+                except TypeError:
+                    df = ak.fund_etf_fund_info_em(fund=self.code)
             if df is None or df.empty:
                 return []
 
-            # Column names: åå¼æ¥æ, åä½åå¼, ç´¯è®¡åå¼, ...
+            # AKShare returns Chinese column names; keep a positional fallback.
             col_map = {}
             for col in df.columns:
-                if "åå¼æ¥æ" in col or "date" in col.lower():
+                name = str(col)
+                if "净值日期" in name or "date" in name.lower():
                     col_map[col] = "date"
-                elif "åä½åå¼" in col or "unit" in col.lower():
+                elif "单位净值" in name or "unit" in name.lower():
                     col_map[col] = "nav"
-                elif "ç´¯è®¡åå¼" in col or "accum" in col.lower():
+                elif "累计净值" in name or "accum" in name.lower():
                     col_map[col] = "acc_nav"
+            if "date" not in col_map.values():
+                ordered = list(df.columns)
+                if len(ordered) >= 3:
+                    col_map = {
+                        ordered[0]: "date",
+                        ordered[1]: "nav",
+                        ordered[2]: "acc_nav",
+                    }
             df = df.rename(columns=col_map)
 
             if "date" not in df.columns:
@@ -574,7 +640,10 @@ class MarketIndexFetcher(IncrementalCacheFetcher):
         """Import the existing _fetch_market_index from data_engine."""
         from data_engine import _fetch_market_index
 
-        return _fetch_market_index(self.index_code, start, end)
+        return cast(
+            List[Dict[str, Any]],
+            _fetch_market_index(self.index_code, start, end),
+        )
 
 
 def get_market_index_incremental(

@@ -1,16 +1,15 @@
 """CLI command handlers — split from monolithic run.py.
 
-Each submodule implements one or more cmd_* handlers. All are re-exported
-here so that cli.py and run.py can import them with
-`from commands import cmd_scan, cmd_sync, ...` — zero API change.
+Only handlers registered in cli.py are re-exported here. Internal helpers
+remain importable from their own modules for tests and workflows.
 """
 
 from commands.analyze import cmd_analyze, cmd_deep_diagnose, cmd_diagnose
-from commands.backtest import cmd_backtest, cmd_backtest_enhanced
+from commands.backtest import cmd_backtest
 from commands.market_regime import cmd_market_regime, cmd_risk_alert
-from commands.portfolio import cmd_portfolio, cmd_portfolio_enhanced
+from commands.portfolio import cmd_portfolio
 from commands.route import cmd_route, cmd_workflow
-from commands.scan import cmd_alpha, cmd_refresh_scan, cmd_scan
+from commands.scan import cmd_scan
 from commands.scheduler import cmd_cache, cmd_scheduler, cmd_track
 from commands.scorecard import cmd_scorecard
 from commands.screen import cmd_screen
@@ -34,18 +33,14 @@ __all__ = [
     # Scan
     "cmd_scan",
     "cmd_screen",
-    "cmd_refresh_scan",
-    "cmd_alpha",
     # Portfolio
     "cmd_portfolio",
-    "cmd_portfolio_enhanced",
     # Sync
     "cmd_fetch",
     "cmd_sync",
     "cmd_status",
     # Backtest
     "cmd_backtest",
-    "cmd_backtest_enhanced",
     # Market regime
     "cmd_market_regime",
     "cmd_risk_alert",

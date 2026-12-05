@@ -1,9 +1,10 @@
 """Core data engine: fundamentals module."""
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
+from config import get as cfg_get
 from utils import (
     normalize_code_for_market,
     safe_float,
@@ -24,6 +25,28 @@ from data_engine.helpers import (
 from data_engine.kline import _yfinance_symbol
 
 logger = logging.getLogger(__name__)
+
+
+def _availability_date(report_date: str) -> str:
+    """Return a conservative public-availability date for a report period.
+
+    Real publisher dates are not available from every upstream source. A
+    configured lag prevents backtests from seeing a report before it could
+    plausibly have been published.
+
+    Args:
+        report_date: Report period end as ``YYYY-MM-DD``.
+
+    Returns:
+        Availability date as ``YYYY-MM-DD``.
+    """
+    cleaned = str(report_date or "")[:10]
+    try:
+        base = datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError:
+        base = datetime.now()
+    lag = int(cfg_get("fundamental_publish_lag_days", 120))
+    return (base + timedelta(days=lag)).strftime("%Y-%m-%d")
 
 
 @_api_call("fundamentals_yf")
@@ -56,6 +79,7 @@ def _fetch_fundamentals_yfinance(
         return {
             "code": code,
             "date": today,
+            "publish_date": today,
             "market_cap": safe_float(info.get("marketCap", 0)),
             "pe_ttm": safe_float(info.get("trailingPE", 0)),
             "pe_static": safe_float(info.get("forwardPE", info.get("trailingPE", 0))),
@@ -96,7 +120,9 @@ def get_fundamentals(
         return cached
     if cached and not force_refresh:
         # Add TTL check: if cached data is stale, refresh it.
-        date_str = str(cached.get("date", "")).strip()
+        date_str = str(
+            cached.get("publish_date") or cached.get("date") or ""
+        ).strip()
         if date_str:
             try:
                 snapshot_date = datetime.strptime(date_str, "%Y-%m-%d")
@@ -164,13 +190,13 @@ def _fetch_fundamentals_us_akshare(code: str, ak) -> Optional[Dict[str, Any]]:
         if cached_rows:
             closes = [r.get("close", 0) for r in cached_rows if r.get("close", 0) > 0]
             if closes:
-                pe_ttm = round(closes[-1] / eps, 2)
+                pe_ttm = round(closes[0] / eps, 2)
     if pb <= 0 and bvps > 0:
         cached_rows = _cache.get_daily_price(code, market="US")
         if cached_rows:
             closes = [r.get("close", 0) for r in cached_rows if r.get("close", 0) > 0]
             if closes:
-                pb = round(closes[-1] / bvps, 2)
+                pb = round(closes[0] / bvps, 2)
 
     # Growth rates (AKShare returns percentage, convert to decimal)
     revenue_growth = _get_num("OPERATE_INCOME_YOY") / 100.0
@@ -218,6 +244,8 @@ def _fetch_fundamentals(code: str, market: str) -> Optional[Dict[str, Any]]:
     PE/PB are computed from cached price + EPS/BVPS when available.
     For US/HK: yfinance is the primary source (AKShare US financials unreliable).
     """
+    result: Optional[Dict[str, Any]] = None
+
     # US: AKShare first (yfinance often rate-limited)
     if market == "US":
         ak = _try_akshare()
@@ -251,7 +279,6 @@ def _fetch_fundamentals(code: str, market: str) -> Optional[Dict[str, Any]]:
 
     # A-shares: THS -> Sina path
     ak = _try_akshare()
-    result: Optional[Dict[str, Any]] = None
     if ak is not None:
         ths_result = _fetch_fundamentals_ths(code, ak)
         sina_result = _fetch_fundamentals_ak(code, market, ak)
@@ -293,10 +320,17 @@ def _fetch_fundamentals_ths(code: str, ak) -> Optional[Dict[str, Any]]:
         return None
 
     latest = df.iloc[-1]
-    today = datetime.now().strftime("%Y-%m-%d")
+    report_date = ""
+    for candidate in ("报告期", "REPORT_DATE", "日期"):
+        if candidate in latest.index:
+            report_date = str(latest[candidate]).strip()[:10]
+            break
+    if not report_date:
+        report_date = datetime.now().strftime("%Y-%m-%d")
     result = {
         "code": code,
-        "date": today,
+        "date": report_date,
+        "publish_date": _availability_date(report_date),
         "market_cap": 0.0,
         "pe_ttm": 0.0,
         "pe_static": 0.0,
@@ -395,6 +429,7 @@ def _fetch_fundamentals_hk_analysis(code: str, ak) -> Optional[Dict[str, Any]]:
         return {
             "code": code,
             "date": date_str,
+            "publish_date": _availability_date(date_str),
             "market": "HK",
             "market_cap": 0.0,  # backfilled from price later
             "pe_ttm": 0.0,
@@ -425,6 +460,7 @@ def _fetch_fundamentals_ak(code: str, market: str, ak) -> Optional[Dict[str, Any
     Extracts ALL quarterly periods from the API response (not just the latest),
     enabling point-in-time historical backtesting.
     """
+    result: Optional[Dict[str, Any]] = None
     try:
         with _akshare_lock:
             if market == "A":
@@ -457,6 +493,7 @@ def _fetch_fundamentals_ak(code: str, market: str, ak) -> Optional[Dict[str, Any
             snap: Dict[str, Any] = {
                 "code": code,
                 "date": col_name,
+                "publish_date": _availability_date(col_name),
                 "market_cap": 0.0,
                 "pe_ttm": 0.0,
                 "pe_static": 0.0,

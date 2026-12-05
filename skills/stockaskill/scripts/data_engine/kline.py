@@ -1,7 +1,6 @@
 """Core data engine: kline module."""
 
 import logging
-import threading
 from datetime import datetime
 from typing import Any, Dict, List
 
@@ -20,6 +19,9 @@ from data_engine.config import (
     _try_baostock,
     _try_efinance,
     _try_yfinance,
+    record_source_failure,
+    record_source_success,
+    source_available,
 )
 from data_engine.helpers import (
     _detect_quality_flags,
@@ -28,14 +30,12 @@ from data_engine.helpers import (
 
 logger = logging.getLogger(__name__)
 
-# Circuit breaker: after N consecutive AKShare EastMoney failures for A-share
-# kline, skip AKShare/efinance for the remainder of the session.
-# Both use push2his.eastmoney.com which can block connections at the network
-# level (RemoteDisconnected). Baostock is used as the primary source instead.
-_akshare_kline_failed = False
-_AKSHARE_FAIL_THRESHOLD = 3
-_akshare_fail_count = 0
-_akshare_fail_lock = threading.Lock()
+# Source identifiers shared by the per-source circuit breaker. Baostock and
+# EastMoney-backed sources are independent; HK/US use their own breakers.
+_SOURCE_BS = "kline_bs"
+_SOURCE_EM = "kline_eastmoney"
+_SOURCE_EF = "kline_ef"
+_SOURCE_YF = "kline_yf"
 
 
 def get_kline(
@@ -65,89 +65,87 @@ def get_kline(
 
 
 def _fetch_kline(code: str, market: str, start: str, end: str) -> List[Dict[str, Any]]:
-    """Fetch K-line with source-order fallback.
+    """Fetch K-line with source-order fallback and per-source circuit breakers.
 
-    For A-shares: baostock -> AKShare/EastMoney.
-    Baostock is tried first because EastMoney (used by both AKShare and efinance)
-    is frequently blocked at the network level (RemoteDisconnected).
+    For A-shares: baostock -> AKShare/EastMoney -> efinance. Baostock is tried
+    first because EastMoney (used by both AKShare and efinance) is frequently
+    blocked at the network level. HK/US use AKShare -> yfinance.
     """
-    global _akshare_kline_failed, _akshare_fail_count
+    result: List[Dict[str, Any]] = []
 
     # -- A-shares: baostock first (EastMoney often blocked) -----------------
     if market == "A":
-        bs = _try_baostock()
-        if bs is not None:
-            try:
-                result = _fetch_kline_bs(code, market, start, end, bs)
-                if result:
-                    return result
-            except Exception as exc:
-                logger.debug(
-                    "Baostock kline failed for %s: %s, trying fallback", code, exc
-                )
+        if source_available(_SOURCE_BS):
+            bs = _try_baostock()
+            if bs is not None:
+                try:
+                    result = _fetch_kline_bs(code, market, start, end, bs)
+                    if result:
+                        record_source_success(_SOURCE_BS)
+                        return result
+                except Exception as exc:
+                    record_source_failure(_SOURCE_BS)
+                    logger.debug(
+                        "Baostock kline failed for %s: %s, trying fallback", code, exc
+                    )
 
-        # Try AKShare/EastMoney only if circuit breaker hasn't tripped
-        if not _akshare_kline_failed:
+        # EastMoney-backed sources share a breaker (same upstream endpoint).
+        if source_available(_SOURCE_EM):
             ak = _try_akshare()
             if ak is not None:
                 try:
                     result = _fetch_kline_sina(code, market, start, end, ak)
                     if result:
-                        with _akshare_fail_lock:
-                            _akshare_fail_count = 0
+                        record_source_success(_SOURCE_EM)
                         return result
                 except Exception as exc:
+                    record_source_failure(_SOURCE_EM)
                     logger.debug("AKShare kline failed for %s: %s", code, exc)
-                    with _akshare_fail_lock:
-                        _akshare_fail_count += 1
-                        if _akshare_fail_count >= _AKSHARE_FAIL_THRESHOLD:
-                            _akshare_kline_failed = True
-                            print(
-                                f"[WARN] EastMoney blocked after "
-                                f"{_akshare_fail_count} consecutive failures. "
-                                f"Skipping AKShare/efinance for remaining "
-                                f"A-share kline fetches.",
-                                flush=True,
-                            )
 
-        # efinance also uses EastMoney -- skip if circuit breaker tripped
-        if not _akshare_kline_failed:
+        if source_available(_SOURCE_EF):
             ef = _try_efinance()
             if ef is not None:
                 try:
                     result = _fetch_kline_ef(code, market, start, end, ef)
                     if result:
+                        record_source_success(_SOURCE_EF)
                         return result
                 except Exception as exc:
+                    record_source_failure(_SOURCE_EF)
                     logger.debug("efinance kline failed for %s: %s", code, exc)
 
-        # No more A-share fallbacks
         _report_no_data(code, market, "K-line")
         return []
 
     # -- HK/US: AKShare -> yfinance -----------------------------------------
-    ak = _try_akshare()
-    if ak is not None:
-        try:
-            result = _fetch_kline_sina(code, market, start, end, ak)
-            if result:
-                return result
-        except Exception as exc:
-            logger.debug(
-                "AKShare kline failed for %s (%s): %s, trying fallback",
-                code,
-                market,
-                exc,
-            )
+    if source_available(_SOURCE_EM):
+        ak = _try_akshare()
+        if ak is not None:
+            try:
+                result = _fetch_kline_sina(code, market, start, end, ak)
+                if result:
+                    record_source_success(_SOURCE_EM)
+                    return result
+            except Exception as exc:
+                record_source_failure(_SOURCE_EM)
+                logger.debug(
+                    "AKShare kline failed for %s (%s): %s, trying fallback",
+                    code,
+                    market,
+                    exc,
+                )
 
-    yf = _try_yfinance()
-    if yf is not None and market in ("HK", "US"):
-        try:
-            result = _fetch_kline_yfinance(code, market, start, end, yf)
-            if result:
-                return result
-        except Exception as exc:
-            logger.debug("yfinance kline failed for %s: %s", code, exc)
+    if market in ("HK", "US") and source_available(_SOURCE_YF):
+        yf = _try_yfinance()
+        if yf is not None:
+            try:
+                result = _fetch_kline_yfinance(code, market, start, end, yf)
+                if result:
+                    record_source_success(_SOURCE_YF)
+                    return result
+            except Exception as exc:
+                record_source_failure(_SOURCE_YF)
+                logger.debug("yfinance kline failed for %s: %s", code, exc)
     _report_no_data(code, market, "K-line")
     return []
 

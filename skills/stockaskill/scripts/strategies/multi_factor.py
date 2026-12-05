@@ -18,7 +18,9 @@ class MultiFactorStrategy(Strategy):
     def name(self) -> str:
         return "multi_factor"
 
-    def analyze(self, code: str, market: str = "A", cached_only: bool = False) -> Dict[str, Any]:
+    def analyze(
+        self, code: str, market: str = "A", cached_only: bool = False
+    ) -> Dict[str, Any]:
         from factors.composite import CompositeAnalyzer
 
         analyzer = CompositeAnalyzer(code, market)

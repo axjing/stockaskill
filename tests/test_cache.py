@@ -14,6 +14,18 @@ def cache(tmp_path):
 
 
 class TestCacheManager:
+    def test_nav_and_index_use_trading_day_cutoff(self, cache, monkeypatch):
+        calls = []
+
+        def _cutoff(days, market="A"):
+            calls.append((days, market))
+            return "2026-01-01"
+
+        monkeypatch.setattr(cache, "_trading_day_cutoff", _cutoff)
+        cache.get_fund_nav("510300", days=365)
+        cache.get_market_index("000300", days=250)
+        assert calls == [(365, "FUND"), (250, "A")]
+
     def test_init_creates_tables(self, cache):
         with cache._conn() as conn:
             sql = (

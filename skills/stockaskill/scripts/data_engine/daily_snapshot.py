@@ -21,9 +21,11 @@ from factors.composite import CompositeAnalyzer
 from factors.momentum import MomentumFactor
 from utils import _board, is_new, is_st, normalize_code_for_market
 
-from data_engine import get_fundamentals, get_kline, get_stock_pool
+from data_engine import get_kline, get_stock_pool
+from data_engine.helpers import _latest_trading_day
 
 _DEFAULT_LOOKBACK_DAYS = 365
+_MIN_RANK_CODES = 2
 _MIN_HISTORY_ROWS = 240
 _MIN_TRADING_DAYS_6M = 126
 _SKIP_RECENT_DAYS = 21
@@ -135,14 +137,19 @@ def _resolve_scope(
     limit: int,
 ) -> tuple[List[str], Dict[str, Dict[str, Any]]]:
     """Resolve the bounded code scope and the pool metadata lookup."""
+    pool = get_stock_pool(market)
+    pool_by_code = {
+        str(stock.get("code", "")).strip(): stock
+        for stock in pool
+        if str(stock.get("code", "")).strip()
+    }
     if codes is not None:
         selected = [
             normalize_code_for_market(str(code).strip(), market)
             for code in codes
             if str(code).strip()
         ]
-        return selected, {}
-    pool = get_stock_pool(market)
+        return selected, pool_by_code
     scope = pool[:limit] if limit else pool
     return (
         [
@@ -150,7 +157,7 @@ def _resolve_scope(
             for stock in scope
             if str(stock.get("code", "")).strip()
         ],
-        {str(stock.get("code", "")).strip(): stock for stock in get_stock_pool(market)},
+        pool_by_code,
     )
 
 
@@ -166,14 +173,19 @@ def build_factor_daily_snapshot(
         market: Market identifier (A/HK/US).
         codes: Explicit bounded code scope. When omitted, the active stock pool
             for *market* is used (bounded by *limit*).
-        as_of_date: Snapshot trade date (YYYY-MM-DD). Defaults to today.
+        as_of_date: Snapshot trade date (YYYY-MM-DD). Defaults to the latest
+            known market trading day, never a wall-clock calendar date.
         limit: Max codes to evaluate when *codes* is omitted (0 = whole pool).
 
     Returns:
         Summary dict with trade_date, requested, written, and per-flag counts.
     """
     cache = get_cache()
-    trade_date = as_of_date or datetime.now().strftime("%Y-%m-%d")
+    trade_date = (
+        as_of_date
+        or _latest_trading_day(market)
+        or datetime.now().strftime("%Y-%m-%d")
+    )
     selected, pool_by_code = _resolve_scope(market, codes, limit)
 
     scored: List[Dict[str, Any]] = []
@@ -188,8 +200,16 @@ def build_factor_daily_snapshot(
             skipped_bj += 1
             continue
 
-        fundamentals = get_fundamentals(code, market, cached_only=True) or {}
-        kline = get_kline(code, market, days=_DEFAULT_LOOKBACK_DAYS, cached_only=True)
+        fundamentals = (
+            cache.get_factor_snapshot_as_of(code, market, trade_date) or {}
+        )
+        kline = [
+            row
+            for row in get_kline(
+                code, market, days=_DEFAULT_LOOKBACK_DAYS, cached_only=True
+            )
+            if str(row.get("date", ""))[:10] <= trade_date
+        ]
         has_fundamentals = bool(fundamentals)
         has_history = len(kline) >= _MIN_HISTORY_ROWS
         if not has_fundamentals and not has_history:
@@ -292,10 +312,12 @@ def build_factor_daily_snapshot(
         ),
     }
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    partial_scope = len(raw_metrics) < _MIN_RANK_CODES
     for row in scored:
         code = row["code"]
         for pct_key, values in percentile_map.items():
-            row[pct_key] = round(float(values.get(code, 0) or 0), 4)
+            value = 0.5 if partial_scope else float(values.get(code, 0.5) or 0.5)
+            row[pct_key] = round(value, 4)
         row["created_at"] = now_str
 
     if hasattr(cache, "upsert_factor_daily_snapshot"):

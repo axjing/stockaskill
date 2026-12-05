@@ -1,8 +1,21 @@
+import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
+
+# Isolate module-scope cache initialisation from the developer's production
+# DuckDB file so parallel pytest sessions cannot collide on a DB lock.
+_test_root = Path(tempfile.mkdtemp(prefix="stockaskill-tests-"))
+_test_config = _test_root / "config.json"
+_test_config.write_text(
+    json.dumps({"duckdb_path": str(_test_root / "test.duckdb")}),
+    encoding="utf-8",
+)
+os.environ.setdefault("STOCKASKILL_CONFIG", str(_test_config))
 
 _repo_root = Path(__file__).resolve().parent.parent
 _scripts = _repo_root / "skills" / "stockaskill" / "scripts"

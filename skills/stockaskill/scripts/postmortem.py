@@ -37,18 +37,17 @@ def build_postmortem_attribution(record: Dict[str, Any]) -> Dict[str, Any]:
         negatives.append("多空两侧表达不够平衡")
         adjustments.append("未来 thesis 需要同时写清主要正面与主要约束。")
 
-    if outcome == "win":
-        primary_driver = "thesis_quality"
-        summary = "复盘显示主要收益更可能来自 thesis 结构较完整，而不是偶发噪声。"
-        adjustments.append("保留当前研究框架，继续强化数据 freshness 检查。")
-    elif outcome == "loss":
-        primary_driver = "risk_or_invalidation"
-        summary = "复盘显示亏损更可能来自风险约束或失效条件执行不足。"
-        adjustments.append("未来优先检查失效条件是否及时触发并执行。")
+    # An outcome label alone is not evidence of a cause. Without a return
+    # series, benchmark and holding period, attribution must stay structural.
+    primary_driver = "structure_only"
+    summary = (
+        f"记录结果为 {outcome}；当前记录缺少收益序列、基准与持有期，"
+        "因此不做因果归因，仅给出 thesis 结构检查清单。"
+    )
+    if outcome == "loss":
+        adjustments.append("回补实际收益与失效触发时间后再判断风险执行是否到位。")
     else:
-        primary_driver = "timing_or_mixed"
-        summary = "复盘结果中性，更多说明 thesis 与时点因素共同作用。"
-        adjustments.append("后续把 thesis 质量与时点选择拆开复核。")
+        adjustments.append("记录持有期收益与基准超额后再评估 thesis 质量。")
 
     return AttributionReport(
         outcome=outcome,

@@ -8,9 +8,10 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
 import pandas as pd
-from utils import safe_float
+from config import get as cfg_get
+from utils import normalize_code_for_market, safe_float
 
-from data_engine.config import _cache
+from data_engine.config import _cache, _cold_start_date
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +290,9 @@ def _detect_quality_flags(
 ) -> List[Dict[str, Any]]:
     """Scan K-line rows for anomalies and attach quality_flags.
 
+    Both newest-first and oldest-first inputs are supported; the preceding
+    session is located by comparing row dates.
+
     Flags (comma-separated):
     - gap_up: large gap between prev close and today open (>3% for A, >5% for HK/US)
     - gap_down: same but downward
@@ -299,11 +303,13 @@ def _detect_quality_flags(
     """
     if not rows:
         return rows
+    newest_first = len(rows) > 1 and str(rows[0].get("date", ""))[:10] > str(
+        rows[-1].get("date", "")
+    )[:10]
     for i, r in enumerate(rows):
         flags = []
         close = r.get("close", 0) or 0
         open_ = r.get("open", 0) or 0
-        high = r.get("high", 0) or 0
         vol = r.get("volume", 0) or 0
 
         # Zero volume on non-zero price day = possible suspension
@@ -314,28 +320,34 @@ def _detect_quality_flags(
         if close <= 0:
             flags.append("data_err")
 
-        # Gap detection (compare open vs prev close)
-        if i + 1 < len(rows):
-            prev_close = rows[i + 1].get("close", 0) or 0
-            if prev_close > 0 and open_ > 0:
-                gap = (open_ - prev_close) / prev_close
-                gap_threshold = 0.03 if market == "A" else 0.05
-                if gap > gap_threshold:
-                    flags.append("gap_up")
-                elif gap < -gap_threshold:
-                    flags.append("gap_down")
+        # Locate the preceding session by date order, not by a fixed index.
+        prev_index = i + 1 if newest_first else i - 1
+        prev_close = 0.0
+        if 0 <= prev_index < len(rows):
+            prev_close = float(rows[prev_index].get("close", 0) or 0)
 
-        # Limit hit detection (A-shares only)
-        if market == "A" and close > 0:
-            # Estimate prior close from current close
-            if abs(close - open_) / max(close, 0.001) < 0.001:
-                # Flat day — check if at limit
-                if open_ > 0 and high > 0:
-                    prev_est = open_ / 1.1
-                    if prev_est > 0 and (close - prev_est) / prev_est > 0.09:
-                        flags.append("limit_up")
-                    elif (close - prev_est) / prev_est < -0.09:
-                        flags.append("limit_down")
+        if prev_close > 0 and open_ > 0:
+            gap = (open_ - prev_close) / prev_close
+            if market == "A":
+                gap_pct = float(cfg_get("data_quality.gap_threshold_pct_a", 3.0))
+            else:
+                gap_pct = float(
+                    cfg_get("data_quality.gap_threshold_pct_cross", 5.0)
+                )
+            threshold = gap_pct / 100.0
+            if gap > threshold:
+                flags.append("gap_up")
+            elif gap < -threshold:
+                flags.append("gap_down")
+
+        # Limit hit detection (A-shares only) uses the real prior close.
+        if market == "A" and close > 0 and prev_close > 0:
+            change_pct = (close - prev_close) / prev_close * 100.0
+            limit_pct = float(cfg_get("data_quality.limit_hit_pct", 9.5))
+            if change_pct >= limit_pct:
+                flags.append("limit_up")
+            elif change_pct <= -limit_pct:
+                flags.append("limit_down")
 
         r["quality_flags"] = ",".join(flags)
 
@@ -417,18 +429,23 @@ def _backfill_valuation_from_price(
             result["market_cap"] = val
 
 
-def _safe_parse_date(value: str, fallback: Optional[datetime] = None) -> datetime:
+def _safe_parse_date(
+    value: str, fallback: Optional[datetime] = None
+) -> Optional[datetime]:
     """Parse a date string that may be 'YYYY-MM-DD' or 'YYYYMMDD'.
 
-    Returns *fallback* (default: now - 365 days) on any parse error so that
-    malformed cached dates do not crash the entire data engine.
+    Args:
+        value: Date string to parse.
+        fallback: Value returned on parse failure. Defaults to None so callers
+            can reject malformed dates instead of silently accepting them.
+
+    Returns:
+        Parsed datetime, or *fallback* when the input is invalid.
     """
-    if fallback is None:
-        fallback = datetime.now() - timedelta(days=365)
     if not value:
         return fallback
     try:
-        return datetime.strptime(value.replace("-", ""), "%Y%m%d")
+        return datetime.strptime(str(value).strip().replace("-", ""), "%Y%m%d")
     except (ValueError, TypeError):
         return fallback
 
@@ -446,58 +463,154 @@ def _add_days(date_str: str, days: int) -> str:
         return _date_str(datetime.now() + timedelta(days=days))
 
 
+def _seed_calendar_from_prices(market: str) -> int:
+    """Seed a market's trade calendar from its cached exchange sessions.
+
+    Used for HK/US/FUND where no remote trading-day source is available. The
+    latest cached session is the authoritative exchange session for those
+    markets; wall-clock dates are never used as a substitute.
+    """
+    from cache import get_cache
+
+    with get_cache()._conn() as conn:
+        conn.execute(
+            "INSERT INTO trade_calendar (market, date, is_open) "
+            "SELECT DISTINCT market, date, 1 FROM daily_price WHERE market=? "
+            "ON CONFLICT (market, date) DO NOTHING",
+            (market,),
+        )
+        row = conn.execute(
+            "SELECT COUNT(*) FROM trade_calendar WHERE market=?", (market,)
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+
 def _latest_trading_day(
     market: str = "A",
     before_or_on: str | None = None,
     auto_sync: bool = True,
 ) -> str | None:
-    """Return the latest open trading day on or before a given date (defaults to today).
+    """Return the latest known open session for *market*.
 
-    Auto-heals the trade calendar if missing or lagging behind by > 7 days.
+    A-shares use the remote Sina calendar. Other markets use cached exchange
+    sessions seeded into the same calendar. No wall-clock date is ever used as
+    a freshness target.
+
+    Args:
+        market: Market identifier (A/HK/US/FUND).
+        before_or_on: Optional upper bound (YYYY-MM-DD).
+        auto_sync: Allow calendar heal/seed when no row is present.
+
+    Returns:
+        Latest known session date, or None when the market has no sessions.
     """
     from cache import get_cache
 
-    if before_or_on is None:
-        before_or_on = _date_str(datetime.now())
-
     cache = get_cache()
+    where = "market=? AND is_open=1"
+    params: tuple[Any, ...] = (market,)
+    if before_or_on:
+        where += " AND date <= ?"
+        params = (market, before_or_on)
+
+    def _query(conn: Any) -> str | None:
+        row = conn.execute(
+            f"SELECT MAX(date) FROM trade_calendar WHERE {where}", params
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+
     try:
         with cache._conn() as conn:
-            row = conn.execute(
-                "SELECT MAX(date) FROM trade_calendar "
-                "WHERE market=? AND is_open=1 AND date <= ?",
-                (market, before_or_on),
-            ).fetchone()
-            if row and row[0]:
-                res_date = row[0]
-                if auto_sync and market == "A":
-                    try:
-                        dt_ref = datetime.strptime(before_or_on, "%Y-%m-%d")
-                        dt_res = datetime.strptime(res_date, "%Y-%m-%d")
-                        if (dt_ref - dt_res).days > 7:
-                            sync_trade_calendar(market)
-                            row_new = conn.execute(
-                                "SELECT MAX(date) FROM trade_calendar "
-                                "WHERE market=? AND is_open=1 AND date <= ?",
-                                (market, before_or_on),
-                            ).fetchone()
-                            if row_new and row_new[0]:
-                                return row_new[0]
-                    except Exception:
-                        pass
-                return res_date
-            elif auto_sync and market == "A":
-                sync_trade_calendar(market)
-                row_new = conn.execute(
-                    "SELECT MAX(date) FROM trade_calendar "
-                    "WHERE market=? AND is_open=1 AND date <= ?",
-                    (market, before_or_on),
-                ).fetchone()
-                if row_new and row_new[0]:
-                    return row_new[0]
-    except Exception:
-        pass
+            result = _query(conn)
+            if result:
+                return result
+            if auto_sync:
+                if market == "A":
+                    sync_trade_calendar(market)
+                else:
+                    _seed_calendar_from_prices(market)
+                result = _query(conn)
+                if result:
+                    return result
+    except Exception as exc:
+        logger.debug("No trading calendar for %s: %s", market, exc)
     return None
+
+
+def _fetch_end_date(market: str = "A") -> str:
+    """Return the end date for an upstream fetch range.
+
+    Prefers the latest known exchange session. The wall-clock date is used
+    only as a cold-start API bound when the market has no cached session at
+    all; it is never used for freshness comparisons.
+    """
+    session = _latest_trading_day(market)
+    if session:
+        return session
+    from cache import get_cache
+
+    cached = get_cache().get_latest_daily_price_date(market)
+    if cached:
+        return str(cached)
+    return _date_str(datetime.now())
+
+
+def _symbol_start_date(code: str, market: str = "A") -> str:
+    """Return the per-symbol fetch start based on ``stock_pool.list_date``.
+
+    New listings never trigger a cold-start fetch from the market baseline;
+    their history begins at their listing date.
+    """
+    base = _cold_start_date(market)
+    canonical = normalize_code_for_market(code, market)
+    row: Dict[str, Any] = {}
+    try:
+        from cache import get_cache
+
+        for candidate in get_cache().get_stock_pool(market):
+            if (
+                normalize_code_for_market(str(candidate.get("code", "")), market)
+                == canonical
+            ):
+                row = candidate
+                break
+    except Exception:
+        row = {}
+    listed = _safe_parse_date(str(row.get("list_date", "")).strip())
+    baseline = _safe_parse_date(base)
+    if listed and baseline and listed > baseline:
+        return _date_str(listed)
+    if len(base) == 8 and base.isdigit():
+        return f"{base[:4]}-{base[4:6]}-{base[6:8]}"
+    return base
+
+
+def infer_publish_date(report_date: str) -> str:
+    """Return a conservative statutory disclosure date for a report period.
+
+    Args:
+        report_date: Report period end date (YYYY-MM-DD).
+
+    Returns:
+        Earliest plausible public availability date for that period.
+    """
+    parsed = _safe_parse_date(report_date)
+    if parsed is None:
+        return report_date
+    md = parsed.strftime("%m-%d")
+    statutory = {
+        "03-31": "04-30",
+        "03-30": "04-30",
+        "06-30": "08-31",
+        "06-29": "08-31",
+        "09-30": "10-31",
+        "09-29": "10-31",
+    }
+    if md in statutory:
+        return f"{parsed.year}-{statutory[md]}"
+    if md in ("12-31", "12-30"):
+        return f"{parsed.year + 1}-04-30"
+    return report_date
 
 
 def sync_trade_calendar(market: str = "A") -> int:

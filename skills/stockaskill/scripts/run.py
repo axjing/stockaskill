@@ -5,8 +5,8 @@ building, backtesting, and data synchronization. All commands follow a
 local-first pattern: sync missing data, then read from cache.
 
 Usage:
-    python stockaskill/scripts/run.py diagnose 600519 --market A
-    python stockaskill/scripts/run.py scan A --top 20
+    python stockaskill/scripts/run.py diagnose 600519 --market A --level quick
+    python stockaskill/scripts/run.py screen --market A --top 20
     python stockaskill/scripts/run.py sync symbol 600519 --market A --days 365
 """
 
@@ -14,9 +14,13 @@ Usage:
 # requires-python = ">=3.10"
 # dependencies = [
 #     "akshare>=1.10.0",
+#     "efinance>=0.5.0",
+#     "baostock>=0.8.8",
+#     "duckdb>=1.1.0",
 #     "pandas>=2.0.0",
 #     "numpy>=1.24.0",
 #     "scipy>=1.10.0",
+#     "yfinance>=0.2.0",
 # ]
 # ///
 
@@ -45,33 +49,12 @@ _scripts_root = str(Path(__file__).resolve().parent)
 if _scripts_root not in sys.path:
     sys.path.insert(0, _scripts_root)
 
-_DEFAULT_BADGE = "--"
-_MIN_PYTHON = (3, 10)
-
-
-def _require_supported_python() -> None:
-    """Exit early with a clear message on unsupported Python versions."""
-    if sys.version_info >= _MIN_PYTHON:
-        return
-    required = ".".join(str(part) for part in _MIN_PYTHON)
-    current = ".".join(str(part) for part in sys.version_info[:3])
-    print(
-        f"stockaskill requires Python >= {required}; current interpreter is {current}.",
-        file=sys.stderr,
-    )
-    print(
-        "Use a Python 3.10+ environment or run via 'uv run"
-        " python stockaskill/scripts/run.py ...'.",
-        file=sys.stderr,
-    )
-    raise SystemExit(1)
-
+# Import command handlers from the commands package after the shared
+# interpreter check; the compatibility helper lives in cli.py.
+from cli import _require_supported_python, build_parser  # noqa: E402
 
 _require_supported_python()
 
-# Import all command handlers from the commands package.
-# The commands package re-exports all cmd_* functions for backward compatibility.
-from cli import build_parser  # noqa: E402
 from commands import (  # noqa: E402
     cmd_backtest,
     cmd_cache,

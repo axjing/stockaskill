@@ -1,6 +1,6 @@
 # DuckDB 本地优先与增量同步数据策略最佳实践
 
-> **版本**: 2.1.0  
+> **版本**: 1.6.0  
 > **底层核心**: DuckDB (`quant_cache.duckdb`)  
 > **归档支持**: SQLite (`quant_cache.db`, 只读冷归档)
 

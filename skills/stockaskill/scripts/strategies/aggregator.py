@@ -1,8 +1,9 @@
 """Strategy aggregator: weighted vote across all strategies."""
 
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
 from config import signal_from_score, signal_thresholds
+
 from strategies.alpha_momentum import AlphaMomentumStrategy
 from strategies.base import Strategy
 from strategies.contrarian import ContrarianStrategy
@@ -12,7 +13,7 @@ from strategies.ma_trend import MATrendStrategy
 from strategies.momentum_enhanced import MomentumEnhancedStrategy
 from strategies.multi_factor import MultiFactorStrategy
 
-_STRATEGIES = [
+_STRATEGIES: List[Callable[[], Strategy]] = [
     MultiFactorStrategy,
     DeepValueStrategy,
     GARPStrategy,

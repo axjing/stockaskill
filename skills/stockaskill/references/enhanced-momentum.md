@@ -28,11 +28,12 @@ Top 3 stocks by enhanced score, allocated 20% each.
 ## CLI usage
 
 ```bash
-# Build enhanced portfolio
-python scripts/run.py portfolio-enhanced --capital 1000000
+# Screen candidates and build an optimized portfolio
+python scripts/run.py screen --market A --preset momentum_enhanced --top 20
+python scripts/run.py portfolio --optimize --capital 1000000 --market A
 
-# Run enhanced backtest
-python scripts/run.py backtest-enhanced
+# Run the registered backtest
+python scripts/run.py backtest --market A
 ```
 
 For detailed portfolio output, see the Portfolio Construction workflow in SKILL.md.

@@ -7,7 +7,14 @@ Each top-level command gets a _add_<name>() function for independent readability
 import argparse
 from typing import Callable
 
+from python_compat import require_supported_python
+
 _FORMAT_CHOICES = ["json", "md", "both", "none"]
+
+
+def _require_supported_python() -> None:
+    """Guard the CLI against unsupported interpreters."""
+    require_supported_python("stockaskill")
 
 
 def _common_output_args(parser: argparse.ArgumentParser) -> None:
@@ -289,9 +296,16 @@ def _add_screen(sub: argparse._SubParsersAction, func: Callable) -> None:
     p.add_argument("--market", default="A", help="Market (A/HK/US)")
     p.add_argument(
         "--preset",
-        choices=["momentum_enhanced", "low_vol", "deep_value"],
+        choices=[
+            "momentum_enhanced",
+            "low_vol",
+            "low_volatility",
+            "deep_value",
+            "value",
+            "balanced",
+        ],
         default="momentum_enhanced",
-        help="Quantitative screening preset",
+        help="Quantitative screening preset (aliases are normalized by the screener)",
     )
     p.add_argument("--top", type=int, default=10, help="Number of results")
     p.add_argument(
@@ -345,6 +359,7 @@ def _add_fetch(sub: argparse._SubParsersAction, func: Callable) -> None:
         "code", nargs="?", default="", help="Stock code (for kline/fundamentals)"
     )
     p.add_argument("--market", default="A")
+    _common_output_args(p)
     p.set_defaults(func=func)
 
 
@@ -564,6 +579,7 @@ def _add_status(sub: argparse._SubParsersAction, func: Callable) -> None:
     p_symbol = data_sub.add_parser("symbol", help="Show symbol sync state")
     p_symbol.add_argument("code", help="Symbol code")
     p_symbol.add_argument("--market", default="A", help="Market (A/HK/US/FUND)")
+    _common_output_args(p_symbol)
     p_symbol.set_defaults(func=func)
 
     p_watchlist = data_sub.add_parser(
@@ -571,6 +587,7 @@ def _add_status(sub: argparse._SubParsersAction, func: Callable) -> None:
         help="Show watchlist sync state",
     )
     p_watchlist.add_argument("--market", default="A", help="Market (A/HK/US/FUND)")
+    _common_output_args(p_watchlist)
     p_watchlist.set_defaults(func=func)
 
     p_portfolio = data_sub.add_parser(
@@ -581,6 +598,7 @@ def _add_status(sub: argparse._SubParsersAction, func: Callable) -> None:
         "--codes", required=True, help="Comma-separated symbol codes"
     )
     p_portfolio.add_argument("--market", default="A", help="Market (A/HK/US/FUND)")
+    _common_output_args(p_portfolio)
     p_portfolio.set_defaults(func=func)
 
     p_etf = data_sub.add_parser(
@@ -588,6 +606,7 @@ def _add_status(sub: argparse._SubParsersAction, func: Callable) -> None:
         help="Show ETF sync state",
     )
     p_etf.add_argument("--codes", required=True, help="Comma-separated ETF codes")
+    _common_output_args(p_etf)
     p_etf.set_defaults(func=func)
 
     p_scan = data_sub.add_parser(
@@ -598,6 +617,7 @@ def _add_status(sub: argparse._SubParsersAction, func: Callable) -> None:
     p_scan.add_argument(
         "--limit", type=int, default=200, help="Candidate scope size used during sync."
     )
+    _common_output_args(p_scan)
     p_scan.set_defaults(func=func)
 
     p_pool = data_sub.add_parser(
@@ -605,6 +625,7 @@ def _add_status(sub: argparse._SubParsersAction, func: Callable) -> None:
         help="Show pool metadata and refresh state",
     )
     p_pool.add_argument("--market", default="A", help="Market (A/HK/US/FUND)")
+    _common_output_args(p_pool)
     p_pool.set_defaults(func=func)
 
 
@@ -623,6 +644,7 @@ def _add_backtest(sub: argparse._SubParsersAction, func: Callable) -> None:
 def _add_scheduler(sub: argparse._SubParsersAction, func: Callable) -> None:
     p = sub.add_parser("scheduler", help="Run scheduled analysis")
     p.add_argument("--run-now", action="store_true")
+    _common_output_args(p)
     p.set_defaults(func=func)
 
 
@@ -674,10 +696,16 @@ def _add_track(sub: argparse._SubParsersAction, func: Callable) -> None:
     p_start.add_argument("--market", default="A", help="Market (A/HK/US)")
     p_start.add_argument("--price", type=float, required=True, help="Entry price")
     p_start.add_argument(
-        "--stop-loss", type=float, default=0.15, help="Stop-loss pct (default 15%%)"
+        "--stop-loss",
+        type=float,
+        default=15.0,
+        help="Stop-loss in percent (default 15 means 15%%)",
     )
     p_start.add_argument(
-        "--take-profit", type=float, default=0.30, help="Take-profit pct (default 30%%)"
+        "--take-profit",
+        type=float,
+        default=30.0,
+        help="Take-profit in percent (default 30 means 30%%)",
     )
     p_start.add_argument("--notes", default="", help="Notes")
     _common_output_args(p_start)

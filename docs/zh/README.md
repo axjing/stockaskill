@@ -2,7 +2,7 @@
 
 [返回文档导航](../README.md) | [实战教程](tutorial.md) | [CLI 参数参考](cli-reference.md) | [数据策略规范](data-strategy.md) | [English Version](../en/README.md)
 
-> **版本**: 2.1.0  
+> **版本**: 1.6.0  
 > **核心引擎**: DuckDB OLAP Columnar Engine (4,244 万行数据，跨 26 年历史周期)  
 > **语言支持**: Python 3.10+  
 > **支持市场**: A 股 / 港股 / 美股 / ETF (`FUND`)
@@ -136,17 +136,17 @@ python skills/stockaskill/scripts/run.py portfolio \
 | `deep` | 跨周期趋势、估值历史分位、多空冲突矩阵、失效条件、研报级逻辑 | 核心持仓建仓、写投研底稿 | ~ 2 秒 |
 
 ```bash
-# 1. 快速基础体检 (等同于原 analyze)
+# 1. 快速基础体检
 python skills/stockaskill/scripts/run.py diagnose 600519 --level quick
 
 # 2. 全量策略与风险诊断 (标准模式)
 python skills/stockaskill/scripts/run.py diagnose 600519 --level full
 
-# 3. 研报级深度论文诊断 (等同于原 deep-diagnose)
+# 3. 研报级深度论文诊断
 python skills/stockaskill/scripts/run.py diagnose 600519 --level deep
 ```
 
-> **兼容性说明**：顶层 `analyze <code>` 与 `deep-diagnose <code>` 作为别名命令永久保留，向后兼容 100%。
+> **命令范围**：仅支持 `cli.py` 注册的命令。单票分析统一使用 `diagnose --level quick|full|deep`。
 
 ---
 
@@ -188,7 +188,7 @@ python skills/stockaskill/scripts/run.py thesis capture 600519 --market A --note
 python skills/stockaskill/scripts/run.py thesis list --market A
 
 # 自动化复核追踪
-python skills/stockaskill/scripts/run.py thesis track 600519 --market A
+python skills/stockaskill/scripts/run.py thesis check --market A --code 600519
 ```
 
 ---

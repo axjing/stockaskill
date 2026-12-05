@@ -34,7 +34,9 @@ class GARPStrategy(Strategy):
     def name(self) -> str:
         return "garp"
 
-    def analyze(self, code: str, market: str = "A", cached_only: bool = False) -> Dict[str, Any]:
+    def analyze(
+        self, code: str, market: str = "A", cached_only: bool = False
+    ) -> Dict[str, Any]:
         fund, kline = self._get_data(code, market, cached_only=cached_only)
 
         pe = self._safe(fund.get("pe_ttm", 0))

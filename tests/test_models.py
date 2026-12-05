@@ -321,7 +321,7 @@ class TestWorkflowRunPlan:
             summary="test",
             description="desc",
             market="A",
-            manifest_path="stockaskill/workflows/portfolio-review-weekly.yaml",
+            manifest_path="stockaskill/workflows/portfolio-review-weekly.json",
             missing_params=["codes"],
             steps=[
                 WorkflowManifestStep(

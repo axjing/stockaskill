@@ -9,7 +9,7 @@ def test_cmd_backtest_uses_cagr_value(capsys):
         "years": 5,
         "period_start": "2018-01-01",
         "period_end": "2023-01-01",
-        "cagr": 0.15,
+        "cagr": 0.20,
         "total_return": 0.8,
         "sharpe": 1.2,
         "max_drawdown": -0.12,
@@ -23,7 +23,7 @@ def test_cmd_backtest_uses_cagr_value(capsys):
 
     output = capsys.readouterr().out
     assert "PASS" in output
-    assert "15.00%" in output
+    assert "20.00%" in output
 
 
 def test_cmd_market_regime_prints_summary(capsys):
@@ -97,7 +97,10 @@ def test_cmd_route_recommends_opportunity_scan(capsys):
     output = capsys.readouterr().out
     assert "Intent: opportunity_scan" in output
     assert "python stockaskill/scripts/run.py market-regime A" in output
-    assert "python stockaskill/scripts/run.py scan A --top 5" in output
+    assert (
+        "python stockaskill/scripts/run.py screen --market A --top 5"
+        in output
+    )
 
 
 def test_cmd_route_recommends_portfolio_flow(capsys):
@@ -206,7 +209,7 @@ def test_cmd_workflow_run_prints_resolved_steps(capsys):
         "market": "A",
         "summary": "每周主题研究例行：主题拆解、单票深诊断、再沉淀 thesis。",
         "description": "desc",
-        "manifest_path": "stockaskill/workflows/theme-research-weekly.yaml",
+        "manifest_path": "stockaskill/workflows/theme-research-weekly.json",
         "context": {"market": "A", "theme": "AI基础设施", "code": "300100"},
         "missing_params": [],
         "steps": [
@@ -656,7 +659,7 @@ def test_format_workflow_run_summary_includes_context_and_missing_params():
         {
             "name": "portfolio-review-weekly",
             "market": "A",
-            "manifest_path": "stockaskill/workflows/portfolio-review-weekly.yaml",
+            "manifest_path": "stockaskill/workflows/portfolio-review-weekly.json",
             "summary": "每周组合复核",
             "description": "desc",
             "context": {"market": "A", "capital": 1000000},

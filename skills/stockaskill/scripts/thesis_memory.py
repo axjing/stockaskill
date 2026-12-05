@@ -5,7 +5,7 @@ import uuid
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 from config import get as cfg_get
 from models import ThesisPostmortem, ThesisRecord
@@ -96,7 +96,7 @@ def save_thesis_record(record: ThesisRecord) -> Dict[str, str]:
 
 def _load_record(path: Path) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
+        return cast(Dict[str, Any], json.load(handle))
 
 
 def list_thesis_records(
@@ -187,6 +187,59 @@ def update_thesis_postmortem(
     return thesis.to_dict()
 
 
+def _evaluate_invalidation_conditions(
+    conditions: List[str],
+    pnl_pct: float,
+    latest_price: float,
+    ma20: float,
+    risk: Dict[str, Any],
+    fundamentals: Dict[str, Any],
+) -> tuple[List[str], List[str]]:
+    """Evaluate recorded conditions against observable thesis state.
+
+    Conditions that cannot be mapped to an observable rule are returned as
+    unevaluated so a thesis is never reported as HEALTHY on unverified terms.
+
+    Args:
+        conditions: Recorded natural-language invalidation conditions.
+        pnl_pct: Unrealized return versus entry price.
+        latest_price: Most recent cached close.
+        ma20: Current 20-day moving average.
+        risk: Risk section of the diagnosis report.
+        fundamentals: Fundamental section of the diagnosis report.
+
+    Returns:
+        Tuple of (triggered conditions, unevaluated conditions).
+    """
+    triggered: List[str] = []
+    unevaluated: List[str] = []
+    for text in conditions:
+        item = str(text)
+        lowered = item.lower()
+        ma20_rule = "ma20" in lowered or ("20" in item and "均线" in item)
+        if ma20_rule and ("跌破" in item or "below" in lowered):
+            if ma20 > 0 and latest_price < ma20:
+                triggered.append(item)
+        elif (
+            "-8" in item
+            or ("8" in item and "%" in item and "跌幅" in item)
+            or "止损" in item
+            or "stop-loss" in lowered
+        ):
+            if pnl_pct <= -8.0:
+                triggered.append(item)
+        elif "风险" in item or "risk" in lowered:
+            if str(risk.get("risk_level", "")).lower() == "high":
+                triggered.append(item)
+        elif "盈利" in item or "profitability" in lowered:
+            check = fundamentals.get("checks", {}).get("profitability")
+            if check not in (None, "", "good"):
+                triggered.append(item)
+        else:
+            unevaluated.append(item)
+    return triggered, unevaluated
+
+
 def check_active_theses(
     market: str = "",
     code: str = "",
@@ -195,6 +248,7 @@ def check_active_theses(
     """Check active theses against latest price and invalidation conditions.
 
     Evaluates:
+      - Recorded invalidation conditions where they map to observable rules
       - Latest price vs entry price (PnL %)
       - MA20 trend (above/below MA20)
       - Hard stop-loss (-8% threshold)
@@ -239,21 +293,38 @@ def check_active_theses(
             if closes:
                 ma20 = sum(closes[:20]) / min(len(closes), 20)
                 if entry_price <= 0:
-                    entry_price = closes[-1]
+                    # K-line rows are newest first; closes[0] is the latest bar.
+                    entry_price = closes[0]
 
         pnl_pct = 0.0
         if entry_price > 0 and latest_price > 0:
             pnl_pct = round((latest_price - entry_price) / entry_price * 100, 2)
 
+        conditions = list(record.get("invalidation_conditions", []) or [])
+        triggered, unevaluated = _evaluate_invalidation_conditions(
+            conditions,
+            pnl_pct,
+            latest_price,
+            ma20,
+            diag.get("risks", {}) or {},
+            diag.get("fundamentals", {}) or {},
+        )
+
         if latest_price <= 0 and entry_price <= 0:
             status = "NO_DATA"
             reason = "行情数据缺失，请先运行 sync symbol 同步数据"
+        elif triggered:
+            status = "INVALIDATED"
+            reason = f"触发记录条件: {'; '.join(triggered[:3])}"
         elif pnl_pct <= -8.0 or (ma20 > 0 and latest_price < ma20 * 0.97):
             status = "INVALIDATED"
             reason = f"触发失效: 收益率={pnl_pct:+.2f}%, 跌破MA20({ma20:.2f})"
-        elif pnl_pct <= -4.0 or (ma20 > 0 and latest_price < ma20):
+        elif unevaluated or pnl_pct <= -4.0 or (ma20 > 0 and latest_price < ma20):
             status = "CAUTION"
-            reason = f"需防守: 收益率={pnl_pct:+.2f}%, 贴近MA20({ma20:.2f})"
+            reason = (
+                f"需防守: 收益率={pnl_pct:+.2f}%, 贴近MA20({ma20:.2f})"
+                f", 未核验条件={len(unevaluated)}"
+            )
         else:
             status = "HEALTHY"
             reason = f"运行正常: 收益率={pnl_pct:+.2f}%, 站稳均线"
@@ -284,9 +355,9 @@ def check_active_theses(
                 "status": status,
                 "reason": reason,
                 "auto_closed": auto_closed,
-                "invalidation_conditions": list(
-                    record.get("invalidation_conditions", []) or []
-                ),
+                "invalidation_conditions": conditions,
+                "triggered_conditions": triggered,
+                "unevaluated_conditions": unevaluated,
                 "created_at": record.get("created_at", ""),
             }
         )

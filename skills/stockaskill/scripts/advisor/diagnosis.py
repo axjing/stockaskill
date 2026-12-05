@@ -3,6 +3,7 @@
 from typing import Any, Dict, List
 
 import numpy as np
+from config import get as cfg_get
 from config import signal_from_score
 from data_engine import get_fundamentals, get_kline
 from data_readiness import build_symbol_quality_summary, ensure_symbol_analysis_ready
@@ -230,10 +231,17 @@ class StockDiagnosis:
         confidence: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Generate final BUY/SELL/HOLD decision."""
-        base_score = strategy.get("final_score", 50)
-        adj_factor = sentiment.get("adjustment_factor", 1.0)
+        base_score = float(strategy.get("final_score", 50) or 50)
+        adj_factor = float(sentiment.get("adjustment_factor", 1.0) or 1.0)
+        factor_weight = float(cfg_get("final_decision.factor_weight", 0.25) or 0.25)
+        factor_score = float(factors.get("total_score", 50) or 50)
+        factor_weight = max(0.0, min(1.0, factor_weight))
 
-        adjusted_score = base_score * adj_factor
+        # The composite factor score is a real decision input, not just
+        # narrative for the bull case.
+        adjusted_score = (
+            base_score * (1.0 - factor_weight) + factor_score * factor_weight
+        ) * adj_factor
 
         # Risk adjustment
         risk_data = risk or {}
@@ -266,6 +274,8 @@ class StockDiagnosis:
             "signal": signal,
             "adjusted_score": round(adjusted_score, 1),
             "base_score": round(base_score, 1),
+            "factor_score": round(factor_score, 1),
+            "factor_weight": round(factor_weight, 3),
             "adjustment_factor": round(adj_factor, 3),
             "confidence_level": confidence_data.get("level", "medium"),
             "confidence_score": confidence_data.get("score", 0.5),
@@ -463,18 +473,15 @@ class StockDiagnosis:
         """
         if len(closes) < period * 2:
             return 50.0
-        # Take most recent (period+1) bars for price changes
-        recent = closes[: period + 1]
-        # Reverse to chronological order (oldest first)
-        recent = recent[::-1]
+        # Chronological order with a full seed window before smoothing.
+        recent = closes[: period * 2][::-1]
         changes = np.diff(recent)
         gains = np.maximum(changes, 0)
         losses = np.maximum(-changes, 0)
 
-        # Wilder's smoothed moving average (Wilder's RSI)
-        avg_gain = gains[0]
-        avg_loss = losses[0]
-        for i in range(1, len(gains)):
+        avg_gain = float(np.mean(gains[:period]))
+        avg_loss = float(np.mean(losses[:period]))
+        for i in range(period, len(gains)):
             avg_gain = (avg_gain * (period - 1) + gains[i]) / period
             avg_loss = (avg_loss * (period - 1) + losses[i]) / period
 

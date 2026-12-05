@@ -5,7 +5,7 @@
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 from cache import get_cache
 from utils import _suppress_output, normalize_code  # noqa: E402
@@ -30,7 +30,7 @@ def get_market_breadth() -> Dict[str, Any]:
     # Try to get from cache first
     cached = _cache.kv_get("market_breadth")
     if cached:
-        return cached
+        return cast(Dict[str, Any], cached)
 
     # Local-first: compute directly from DuckDB daily_price
     try:
@@ -114,7 +114,7 @@ def get_north_flow(days: int = 20) -> List[Dict[str, Any]]:
     """
     cached = _cache.kv_get("north_flow")
     if cached:
-        return cached
+        return cast(List[Dict[str, Any]], cached)
 
     records = []
     try:
@@ -159,7 +159,7 @@ def get_guba_sentiment(code: str) -> Dict[str, Any]:
 
     cached = _cache.kv_get(f"guba:{digits}")
     if cached:
-        return cached
+        return cast(Dict[str, Any], cached)
 
     try:
         import akshare as ak
@@ -229,7 +229,7 @@ def aggregate_market_sentiment() -> float:
     north = get_north_flow(20)
 
     # Market breadth component (40%)
-    breadth_score = breadth.get("sentiment_score", 0.5)
+    breadth_score = float(breadth.get("sentiment_score", 0.5))
 
     # North flow component (30%)
     if north:
@@ -240,4 +240,4 @@ def aggregate_market_sentiment() -> float:
         north_score = 0.5
 
     # Combined
-    return round(breadth_score * 0.4 + north_score * 0.3 + 0.3, 3)
+    return float(round(breadth_score * 0.4 + north_score * 0.3 + 0.3, 3))

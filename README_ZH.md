@@ -194,14 +194,14 @@ uv run python skills/stockaskill/scripts/run.py sync repair --market A --codes 6
 ```bash
 # 记录建仓论据与入场价格
 uv run python skills/stockaskill/scripts/run.py thesis capture 600519 --market A \
-  --notes "低波动蓝筹配置，股息率 > 3.5%" --catalyst "业绩稳健增长"
+  --notes "低波动蓝筹配置，股息率 > 3.5%；催化：业绩稳健增长"
 
 # 每日持仓异动与动态止盈止损巡检预警
 uv run python skills/stockaskill/scripts/run.py risk-alert --market A
 
 # 平仓出场复盘与盈亏归因
 uv run python skills/stockaskill/scripts/run.py thesis postmortem --code 600519 --market A \
-  --outcome win --return-pct 15.2 --notes "达到目标盈利位止盈平仓"
+  --outcome win --notes "达到目标盈利位止盈平仓（+15.2%）"
 ```
 
 ---

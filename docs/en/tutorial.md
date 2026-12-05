@@ -355,8 +355,7 @@ Record trade rationale, entry pricing, and catalysts:
 ```bash
 uv run python skills/stockaskill/scripts/run.py thesis capture 600519 \
   --market A \
-  --notes "Defensive blue-chip allocation; dividend yield > 3.5%; awaiting valuation mean-reversion" \
-  --catalyst "Q3 earnings momentum"
+  --notes "Defensive blue-chip allocation; dividend yield > 3.5%; awaiting valuation mean-reversion; catalyst: Q3 earnings momentum"
 ```
 
 ### 8.2 Daily Position & Risk Alerts (`risk-alert`)
@@ -379,8 +378,7 @@ uv run python skills/stockaskill/scripts/run.py thesis postmortem \
   --code 600519 \
   --market A \
   --outcome win \
-  --return-pct 15.2 \
-  --notes "Exited at target resistance level"
+  --notes "Exited at target resistance level (+15.2%)"
 ```
 
 ---
@@ -402,16 +400,23 @@ Output:
 {
   "market": "A",
   "preset": "low_vol",
-  "total_screened": 5421,
-  "top_count": 3,
-  "stocks": [
+  "top_n": 3,
+  "count": 3,
+  "data_readiness": {
+    "market": "A",
+    "cached_symbols": 5421,
+    "latest_date": "2026-12-01",
+    "snapshot_date": "2026-12-01",
+    "is_ready": true
+  },
+  "candidates": [
     {
       "code": "600036",
       "name": "China Merchants Bank",
-      "composite_score": 0.884,
-      "volatility_score": 0.92,
-      "pe": 5.8,
-      "pb": 0.72
+      "score": 88.4,
+      "current_price": 38.2,
+      "source": "factor_daily_snapshot",
+      "metrics": {"ret_6m": 4.2, "vol_12m": 12.1, "pe_ttm": 5.8}
     }
   ]
 }

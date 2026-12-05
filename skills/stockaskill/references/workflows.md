@@ -44,22 +44,22 @@ python stockaskill/scripts/run.py workflow run theme-research-weekly --market A 
 - 适用于“找机会”“筛股票”“看有哪些可买标的”等请求。
 - 推荐路径：
   - `market-regime`
-  - `scan`
-  - `alpha`
+  - `screen --preset momentum_enhanced`
+  - `screen --preset deep_value`
   - `diagnose <TOP_CODE>`
 
 ### 2. `market_check`
 - 适用于“先看风险姿态”“市场现在能不能加仓”等请求。
 - 推荐路径：
   - `market-regime`
-  - 条件允许后再进入 `scan`
+  - 条件允许后再进入 `screen`
 
 ### 3. `analyze_symbol`
 - 适用于用户给出 `--code`，但目标更偏基础分析而不是冲突诊断。
 - 推荐路径：
   - `sync symbol`
-  - `analyze`
-  - `diagnose`
+  - `diagnose --level quick`
+  - `diagnose --level deep`
 
 ### 4. `diagnose_symbol`
 - 适用于“诊断”“复核”“失效条件”“bull / bear”类请求。
@@ -92,7 +92,7 @@ python stockaskill/scripts/run.py workflow run theme-research-weekly --market A 
 - 适用于每日开盘前或收盘后例行检查。
 - 典型路径：
   - `market-regime`
-  - `scan`
+  - `screen`
 
 ### 2. `portfolio-review-weekly`
 - 适用于每周组合 review。
@@ -112,13 +112,13 @@ python stockaskill/scripts/run.py workflow run theme-research-weekly --market A 
   - `--code`
 - 典型路径：
   - `theme-scan`
-  - `deep-diagnose`
+  - `diagnose --level deep`
   - `thesis capture`
 
 ## 设计边界
 
 - 不做开放式 LLM 意图理解，只做关键词匹配。
 - `workflow run` 当前只解析并展开 routine，不直接执行 shell。
-- manifest 当前使用 stdlib 可解析的 JSON-compatible YAML 形式，避免引入新依赖。
+- manifest 使用 `.json` 文件，由 stdlib `json` 解析，避免引入新依赖。
 - 不新增新的分析能力，只负责把用户目标路由或编排到既有命令。
-- 不改变 `scan / alpha / diagnose / portfolio / backtest / sync / status` 的现有语义。
+- 不改变 `screen / diagnose / portfolio / backtest / sync / status` 的现有语义。

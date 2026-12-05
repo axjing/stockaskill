@@ -16,7 +16,7 @@
                     +----------------v------------------------+
                     |          Data Engine (Orchestrator)       |
                     |                                          |
-                    |  1. Check SQLite cache                   |
+                    |  1. Check DuckDB cache                   |
                     |  2. Compute missing gaps                 |
                     |  3. Fetch gaps via source chain          |
                     |  4. UPSERT into cache                    |
@@ -30,8 +30,8 @@
               +--------------+ +------------+ +-------------+
                       |              |              |
               +-------v--------------v--------------v--------+
-              |            SQLite Cache Layer                 |
-              |  quant_cache.db                               |
+              |            DuckDB Cache Layer                 |
+              |  quant_cache.duckdb (active)                   |
               |  +-----------+----------+------------------+  |
               |  | symbols   | ohlcv    | sync_watermarks  |  |
               |  | metadata  | daily    | (gap tracking)   |  |
@@ -39,7 +39,7 @@
               +------------------------------------------------+
 ```
 
-## 2. SQLite Schema Design
+## 2. DuckDB Schema Design
 
 ```sql
 -- Symbol metadata
@@ -345,7 +345,7 @@ results = engine.batch_get_ohlcv(symbols, start, end)
 
 | Operation | Latency | Notes |
 |---|---|---|
-| Cache read (90 days, 1 symbol) | < 5 ms | SQLite indexed |
+| Cache read (90 days, 1 symbol) | < 5 ms | DuckDB indexed |
 | Cache read (90 days, 200 symbols) | < 50 ms | Batch SELECT |
 | Incremental fetch (3 days, 1 symbol) | 200-800 ms | Single API call |
 | Incremental fetch (3 days, 200 symbols) | 30-90 s | Rate-limited |

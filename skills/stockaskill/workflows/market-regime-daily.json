@@ -9,7 +9,7 @@
   "required_params": [],
   "tags": ["daily", "market", "scan"],
   "notes": [
-    "如果 `new_positions_allowed=no`，后续 scan 结果应更多用于观察而不是扩张风险。"
+    "如果 `new_positions_allowed=no`，后续 screen 结果应更多用于观察而不是扩张风险。"
   ],
   "steps": [
     {

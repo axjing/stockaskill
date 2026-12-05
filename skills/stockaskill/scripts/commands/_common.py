@@ -12,7 +12,6 @@ from config import load_config
 load_config()
 
 _DEFAULT_BADGE = "--"
-_MIN_PYTHON = (3, 10)
 _SCORE_BADGES = [(65, "##"), (35, "==")]
 _JSON_STDOUT: Optional[TextIO] = None
 
@@ -37,27 +36,6 @@ def json_stdout_guard(enabled: bool) -> Iterator[None]:
             yield
     finally:
         _JSON_STDOUT = prev_out
-
-
-def _require_supported_python() -> None:
-    """Exit early with a clear message on unsupported Python versions."""
-    if sys.version_info >= _MIN_PYTHON:
-        return
-    required = ".".join(str(part) for part in _MIN_PYTHON)
-    current = ".".join(str(part) for part in sys.version_info[:3])
-    print(
-        f"stockaskill requires Python >= {required}; current interpreter is {current}.",
-        file=sys.stderr,
-    )
-    print(
-        "Use a Python 3.10+ environment or run via 'uv run"
-        " python stockaskill/scripts/run.py ...'.",
-        file=sys.stderr,
-    )
-    raise SystemExit(1)
-
-
-_require_supported_python()
 
 
 from data_engine import (  # noqa: E402
@@ -108,6 +86,15 @@ def _cmd_error(msg: str, show_traceback: bool = False) -> None:
         traceback.print_exc(file=sys.stderr)
 
 
+def _emit_json(payload: dict) -> None:
+    """Write a minified JSON payload to the preserved stdout."""
+    target = _JSON_STDOUT if _JSON_STDOUT is not None else sys.stdout
+    print(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str),
+        file=target,
+    )
+
+
 def _save_report(
     name: str,
     fmt: str,
@@ -116,26 +103,39 @@ def _save_report(
     md: Optional[str] = None,
     metadata: Optional[dict] = None,
 ) -> None:
-    """Save report in requested formats."""
+    """Save reports, or stream minified JSON without touching disk in JSON mode.
+
+    Args:
+        name: Report name used for file output.
+        fmt: Output format: ``json``, ``md``, ``both``, or ``none``.
+        output_dir: Directory for file-based formats.
+        data: Structured payload for JSON formats.
+        md: Markdown text for Markdown formats.
+        metadata: Optional report metadata for file-based JSON reports.
+    """
     if fmt == "none":
         return
-    if fmt in ("json", "both") and data is not None:
-        is_json_direct = fmt == "json"
-        save_report(
-            data,
-            name,
-            output_dir=output_dir,
-            metadata=metadata,
-            verbose=not is_json_direct,
-        )
-        if is_json_direct:
-            target = _JSON_STDOUT if _JSON_STDOUT is not None else sys.stdout
-            print(
-                json.dumps(data, indent=2, ensure_ascii=False, default=str),
-                file=target,
-            )
+    if fmt == "json":
+        if data is not None:
+            _emit_json(data)
+        return
+    if fmt == "both" and data is not None:
+        save_report(data, name, output_dir=output_dir, metadata=metadata)
     if fmt in ("md", "both") and md is not None:
         save_markdown(md, name, output_dir=output_dir)
+
+
+def _emit_json_error(message: str) -> None:
+    """Emit a JSON error payload when the caller requested JSON output."""
+    _emit_json({"error": message})
+
+
+def _fail_or_print(args: argparse.Namespace, message: str) -> None:
+    """Report a command failure as JSON in JSON mode, otherwise to stderr."""
+    if _is_json_mode(args):
+        _emit_json_error(message)
+    else:
+        print(message, file=sys.stderr)
 
 
 def _print_pool_summary(market: str) -> None:

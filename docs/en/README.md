@@ -2,7 +2,7 @@
 
 [Docs Portal](../README.md) | [Hands-On Tutorial](tutorial.md) | [CLI Reference](cli-reference.md) | [Data Strategy](data-strategy.md) | [简体中文版](../zh/README.md)
 
-> **Version**: 2.1.0  
+> **Version**: 1.6.0  
 > **Core Engine**: DuckDB OLAP Columnar Store (42.44 Million rows across 26 years)  
 > **Python Runtime**: Python 3.10+  
 > **Supported Markets**: China A-Shares / Hong Kong / US Equities / ETFs (`FUND`)
@@ -133,17 +133,17 @@ Consolidates fragmented analysis commands into a clean facade controlled by `--l
 | `deep` | Multi-horizon trend, conflict matrix, bull/bear cases, thesis conditions | Core thesis generation, research reports | ~ 2.0s |
 
 ```bash
-# Quick health check (equivalent to legacy analyze)
+# Quick health check
 python skills/stockaskill/scripts/run.py diagnose 600519 --level quick
 
 # Full strategy and sentiment check (standard mode)
 python skills/stockaskill/scripts/run.py diagnose 600519 --level full
 
-# In-depth multi-scenario research thesis (equivalent to legacy deep-diagnose)
+# In-depth multi-scenario research thesis
 python skills/stockaskill/scripts/run.py diagnose 600519 --level deep
 ```
 
-> **Backward Compatibility**: Top-level commands `analyze <code>` and `deep-diagnose <code>` are preserved as permanent aliases.
+> **CLI surface**: Only commands registered in `cli.py` are supported. Use `diagnose --level quick|full|deep` for all single-stock analysis.
 
 ---
 
@@ -185,7 +185,7 @@ python skills/stockaskill/scripts/run.py thesis capture 600519 --market A --note
 python skills/stockaskill/scripts/run.py thesis list --market A
 
 # Check invalidation conditions
-python skills/stockaskill/scripts/run.py thesis track 600519 --market A
+python skills/stockaskill/scripts/run.py thesis check --market A --code 600519
 ```
 
 ---

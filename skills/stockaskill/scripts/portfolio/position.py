@@ -1,18 +1,27 @@
-"""Position sizing models: Kelly formula and fixed fraction."""
+"""Position sizing models: score-based sizing and fixed-fraction risk sizing.
+
+The ``kelly_fraction`` helper implements the Kelly criterion for callers that
+have *empirical* win rates and payoff ratios. Strategy scores are NOT a
+substitute for those estimates, so ``compute_position`` deliberately uses a
+transparent score-based fraction instead of fabricating Kelly inputs.
+"""
 
 from models import Position
 
 
 def kelly_fraction(win_prob: float, avg_win: float, avg_loss: float) -> float:
-    """Calculate Kelly fraction.
+    """Calculate a half-Kelly fraction from empirical trade statistics.
+
+    Callers must supply measured win rate and average win/loss amounts. Passing
+    values inferred from a strategy score would produce false precision.
 
     Args:
-        win_prob: Probability of winning [0, 1].
-        avg_win: Average win amount (positive).
-        avg_loss: Average loss amount (positive).
+        win_prob: Empirically measured probability of winning [0, 1].
+        avg_win: Empirically measured average win amount (positive).
+        avg_loss: Empirically measured average loss amount (positive).
 
     Returns:
-        Kelly fraction f = (bp - q) / b, clipped to [0, 0.25].
+        Half-Kelly fraction f = 0.5 * (bp - q) / b, clipped to [0, 0.25].
     """
     if avg_loss <= 0 or win_prob <= 0:
         return 0.0
@@ -51,10 +60,14 @@ def compute_position(
     capital: float,
     score: float,
     current_price: float,
-    method: str = "kelly",
+    method: str = "score",
     max_weight: float = 0.20,
 ) -> Position:
     """Compute position sizing for a stock.
+
+    ``score`` sizing allocates at most 20% of capital for a perfect score;
+    it is a scoring heuristic, not an estimate of win odds or payoff. The
+    legacy ``kelly`` method name is accepted as an alias for ``score``.
 
     Args:
         code: Stock code.
@@ -63,7 +76,7 @@ def compute_position(
         capital: Total portfolio capital.
         score: Strategy score (0-100).
         current_price: Current stock price.
-        method: 'kelly' or 'fixed'.
+        method: 'score' (or legacy 'kelly' alias) or 'fixed'.
         max_weight: Maximum position weight.
 
     Returns:
@@ -80,19 +93,10 @@ def compute_position(
             current_price=0,
         )
 
-    if method == "kelly":
-        win_prob = min(0.9, max(0.1, score / 100))
-        # Scale avg_win/avg_loss by score: high scores get better
-        # win/loss ratios, low scores get worse ratios.
-        # Baseline: score=50 → avg_win=0.12, avg_loss=0.10
-        # Score=80 → avg_win=0.20, avg_loss=0.06
-        # Score=20 → avg_win=0.05, avg_loss=0.18
-        base_ratio = score / 100.0
-        avg_win = max(0.02, 0.03 + base_ratio * 0.25)
-        avg_loss = max(0.02, 0.22 - base_ratio * 0.20)
-        weight = kelly_fraction(win_prob, avg_win, avg_loss)
-    else:
-        weight = score / 100 * 0.20  # Max 20% for perfect score
+    # Transparent score-based heuristic: 20% of capital at score=100,
+    # 10% at score=50. No win-rate/payoff figures are invented. The legacy
+    # "kelly" and "fixed" method names both resolve to this sizing rule.
+    weight = min(0.20, max(0.0, score / 100.0 * 0.20))
 
     weight = min(weight, max_weight)
     allocation = capital * weight

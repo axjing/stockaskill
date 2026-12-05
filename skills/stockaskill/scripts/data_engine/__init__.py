@@ -119,4 +119,10 @@ __all__ = [
     "_fetch_hk_stock_pool",
     "_fetch_us_stock_pool",
     "_refresh_stock_pool",
+    "compute_incremental_fetch_window",
+    "get_market_watermark",
+    "get_symbol_watermark",
+    "update_symbol_incremental",
+    "update_symbols_batch",
+    "validate_ohlc_record",
 ]

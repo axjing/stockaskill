@@ -64,6 +64,8 @@ class GrowthFactor(Factor):
         Compares recent 30-day return against prior 30-day return
         to measure second-order rate of change (acceleration).
         """
+        accel_min = float(accel_min)
+        accel_max = float(accel_max)
         if len(kline) < 61:
             return 0.5
         closes = [row.get("close", 0) for row in kline[:120]]
@@ -75,5 +77,5 @@ class GrowthFactor(Factor):
         accel = ret_recent - ret_prior
         accel_span = accel_max - accel_min
         if accel_span > 0:
-            return max(0, min(1, (accel - accel_min) / accel_span))
+            return float(max(0, min(1, (accel - accel_min) / accel_span)))
         return 0.5

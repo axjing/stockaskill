@@ -1,7 +1,7 @@
 """Base factor class and normalization utilities."""
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 
 import numpy as np
 from config import get as cfg_get
@@ -18,7 +18,7 @@ class Factor(ABC):
     @property
     def weight(self) -> float:
         """Default weight from config."""
-        return cfg_get(f"factor_weights.{self.name}", 0.1)
+        return cast(float, cfg_get(f"factor_weights.{self.name}", 0.1))
 
     @abstractmethod
     def compute(

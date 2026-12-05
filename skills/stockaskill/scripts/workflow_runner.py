@@ -22,7 +22,7 @@ def _default_workflows_dir() -> Path:
 def list_workflow_manifests(workflows_dir: Path | None = None) -> list[str]:
     """List available workflow manifest names."""
     base_dir = workflows_dir or _default_workflows_dir()
-    return sorted(path.stem for path in base_dir.glob("*.yaml"))
+    return sorted(path.stem for path in base_dir.glob("*.json"))
 
 
 def load_workflow_manifest(
@@ -32,7 +32,7 @@ def load_workflow_manifest(
     """Load one workflow manifest from disk.
 
     Args:
-        name: Manifest stem without `.yaml`.
+        name: Manifest stem without `.json`.
         workflows_dir: Optional manifest directory override.
 
     Returns:
@@ -43,7 +43,7 @@ def load_workflow_manifest(
         ValueError: If the manifest schema is invalid.
     """
     base_dir = workflows_dir or _default_workflows_dir()
-    path = base_dir / f"{name}.yaml"
+    path = base_dir / f"{name}.json"
     if not path.exists():
         raise FileNotFoundError(f"Workflow manifest not found: {name}")
 
@@ -143,7 +143,7 @@ def build_workflow_run_plan(
             "缺少必要参数时，命令会保留占位符；先补齐参数再执行对应 step。",
         )
 
-    manifest_path = str((workflows_dir or _default_workflows_dir()) / f"{name}.yaml")
+    manifest_path = str((workflows_dir or _default_workflows_dir()) / f"{name}.json")
     return WorkflowRunPlan(
         name=manifest.name,
         summary=manifest.summary,

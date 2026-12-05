@@ -34,11 +34,11 @@ Activate on any of these user intents:
 | Keyword / pattern | Likely intent |
 |---|---|
 | Code like 600519, AAPL, 0700.HK, 510300 | Single stock analysis or diagnosis |
-| Chinese name like 贵州茅台 | Resolve from pool, then analyze |
+| Chinese name like 贵州茅台 | Resolve from pool, then diagnose |
 | Find top stocks in [market], 选股, 动量筛选, 低波防御, 深度价值 | Vectorized cross-sectional screening via DuckDB (`screen`) |
 | 目标组合, 收益回撤优化, 组合优化, 年化8%最大回撤5% | Target-constrained portfolio optimization (`portfolio --optimize`) |
 | 动态更新, 增量更新, 数据保鲜, 推进交易日 | Dynamic incremental sync with validation (`sync update`) |
-| Ranking, alpha, momentum | Alpha momentum scan |
+| Ranking, alpha, momentum | Multi-factor screen |
 | Portfolio, 组合, allocation | Portfolio construction |
 | Backtest, 回测, validation | Historical backtest |
 | ETF, 场内基金, 510300, 159915 | ETF screening / ETF data sync |
@@ -47,7 +47,7 @@ Activate on any of these user intents:
 | Trade ticket, 委托清单, 交易下单 | Portfolio trade ticket generation |
 | Theme, 主题, 产业链?| Theme research |
 | Scorecard, attribution, 评分卡?| Structured evaluation / attribution |
-| Sentiment, sentiment, 情绪 | Market sentiment check |
+| Sentiment, sentiment, 情绪 | Market posture check |
 | Refresh, 刷新, cache | Data operations |
 
 ## Before you start
@@ -81,7 +81,7 @@ to `run.py`:
 
 For brevity, commands below use `$SKILL` to mean the skill installation directory.
 
-If the cache is cold, `analyze`, `diagnose`, `scan`, `alpha`, `portfolio`,
+If the cache is cold, `diagnose`, `screen`, `portfolio`,
 and `backtest` now warm only the data they actually need before scoring.
 
 ## Parameter inference
@@ -106,10 +106,10 @@ Map user intent to CLI parameters:
 | "检查观点" or "观点失效巡检" | `thesis check --market A` |
 | "回测" (no market specified) | `backtest --market A` (default) |
 | "回测美股" | `backtest --market US` |
-| "ETF筛选" | `scan FUND --top <N>` |
+| "ETF筛选" | `screen --market FUND --top <N>` |
 
 When the user doesn't specify a value, use the CLI default:
-`--top 20` for scan, `--top 10` for alpha, `--capital 1000000` for portfolio,
+`--top 20` for screen, `--top 10` for diagnose, `--capital 1000000` for portfolio,
 `--market A` for single-stock commands.
 
 ## Agent output contract (--json)
@@ -285,11 +285,11 @@ Bounded sync and diagnostics:
 
 Operational commands:
 
-    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scheduler --run-now  # analyze all watchlist
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scheduler --run-now  # diagnose all watchlist
     "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache stats          # cache stats
     "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache cleanup --days 30  # purge old entries
     "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache engine         # show active engine
-    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache migrate        # SQLite -> DuckDB (one-time)
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache stats          # inspect active DuckDB cache
 
 ## Output guidelines
 
@@ -325,7 +325,7 @@ Use Chinese for A-share content unless the user writes in English. Use English f
 | Symptom | Cause | Fix |
 |---|---|---|
 | ModuleNotFoundError: No module named config | Wrong working directory | Run from project root and call `uv run python "$SKILL/scripts/run.py" ...` |
-| Scan returns 0 results | Cache empty or candidate history missing | run `uv run python "$SKILL/scripts/run.py" fetch pool` once, then retry |
+| Screen returns 0 results | Cache empty or candidate history missing | run `uv run python "$SKILL/scripts/run.py" sync scan-universe --market A` once, then retry |
 | Daily API limit reached | Local API budget or upstream throttling reached | Wait; use cached data |
 | No BUY signals | Market weakness or cold cache | Run diagnose on individual stocks |
 | import akshare fails | Not installed | uv pip install akshare efinance baostock |
@@ -336,14 +336,14 @@ Use Chinese for A-share content unless the user writes in English. Use English f
 
 ## Key principles
 
-1. **Local-first, fetch on miss** — quant_cache.db (or the DuckDB cache when enabled) before any AKShare API call. Incrementally backfill only missing date ranges. Never download full history on a warm cache. Reuse cached data whenever it is sufficient and fresh.
+1. **Local-first, fetch on miss** — always read quant_cache.duckdb (DuckDB) before any AKShare API call; quant_cache.db is an untouched offline cold archive. Incrementally backfill only missing date ranges. Never download full history on a warm cache. Reuse cached data whenever it is sufficient and fresh.
 2. **Multi-factor, multi-strategy** - Weighted vote across 6 strategies from 7 factor dimensions.
-3. **Task-scoped warmup** - `analyze`/`scan`/`backtest` fetch only the minimal missing pool, history, fundamentals, or index data.
+3. **Task-scoped warmup** - `diagnose`/`screen`/`backtest` fetch only the minimal missing pool, history, fundamentals, or index data.
 4. **Market-aware caching** - A/HK/US/FUND pools and TTL metadata are tracked independently.
 5. **ETF-first fund semantics** - `FUND` currently means exchange-traded ETF workflows, not broad mutual-fund coverage.
 6. **Metadata-aware cross-market support** - HK/US pools carry source, status, and completeness signals; low-quality metadata may be soft-penalized in ranking.
 7. **Script-driven** - Run `uv run python "$SKILL/scripts/run.py"`, never reimplement logic.
-8. **Parallel scoring** - Thread pool (8 workers) for alpha scans.
+8. **Parallel scoring** - Thread pool (8 workers) for cross-sectional screening.
 9. **Research-memory aware** - Prefer thesis/theme/scorecard workflows when the user asks for follow-up, review, or attribution.
 10. **Graceful degradation** - Cache-only mode on API limit. Partial results over failures.
 

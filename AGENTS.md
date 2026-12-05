@@ -333,7 +333,7 @@ uv run python skills/stockaskill/scripts/run.py screen --market A --preset low_v
 uv run python skills/stockaskill/scripts/run.py portfolio --optimize --target-cagr 0.08 --max-drawdown 0.05 --top-k 5 --market A
 uv run python skills/stockaskill/scripts/run.py sync update 600519 --market A
 uv run python skills/stockaskill/scripts/run.py diagnose 600519 --market A
-uv run python skills/stockaskill/scripts/run.py deep-diagnose 600519 --market A
+uv run python skills/stockaskill/scripts/run.py diagnose 600519 --market A --level deep
 uv run python skills/stockaskill/scripts/run.py workflow list
 uv run python skills/stockaskill/scripts/run.py scorecard diagnose 600519 --market A
 uv run python skills/stockaskill/scripts/run.py sync scan-universe --market A --full-history

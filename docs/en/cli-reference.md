@@ -1,6 +1,6 @@
 # Complete CLI Reference & Agent Tool Invocation Guide
 
-> **Version**: 2.1.0  
+> **Version**: 1.6.0  
 > **CLI Entrypoint**: `python skills/stockaskill/scripts/run.py <command> [options]`
 
 ---
@@ -24,13 +24,13 @@ The following flags can be passed to any sub-command:
 | Category               | Commands                                            |
 +------------------------+-----------------------------------------------------+
 | Screening & Portfolio  | screen, portfolio                                   |
-| Single-Stock Diagnosis | diagnose (quick/full/deep), analyze*, deep-diagnose*|
-| Thesis Lifecycle       | thesis (capture, list, update, track)               |
+| Single-Stock Diagnosis | diagnose --level quick/full/deep             |
+| Thesis Lifecycle       | thesis (capture/list/review/postmortem/check), track start |
 | Sync & Maintenance     | sync, cache stats, status                           |
-| Market & Sentiment     | sentiment, regime, scan                             |
+| Market & Sentiment     | market-regime, screen, diagnose                     |
 | Workflows & Evaluation | workflow (list, run), scorecard                     |
 +------------------------+-----------------------------------------------------+
-* Note: Asterisked commands are permanent aliases for backward compatibility.
+* Note: Only commands registered in `cli.py` are supported; there are no hidden aliases.
 ```
 
 ---
@@ -78,30 +78,39 @@ python skills/stockaskill/scripts/run.py screen \
   "preset": "momentum_enhanced",
   "top_n": 2,
   "count": 2,
+  "data_readiness": {
+    "market": "A",
+    "cached_symbols": 5421,
+    "latest_date": "2026-12-01",
+    "snapshot_date": "2026-12-01",
+    "is_ready": true
+  },
   "candidates": [
     {
       "code": "688146",
       "name": "中船特气",
       "score": 346.0,
-      "f_score": 0,
-      "metrics": {"return_20d": 0.42, "close": 58.2}
+      "current_price": 58.2,
+      "source": "factor_daily_snapshot",
+      "metrics": {"ret_6m": 42.0, "pe_ttm": 31.2, "f_score": 0}
     }
   ],
-  "portfolio_pipeline": {
+  "portfolio": {
+    "name": "Screened Portfolio",
     "capital": 1000000.0,
-    "weights": {"688146": 0.35},
-    "trade_tickets": [
-      {
-        "code": "688146",
-        "weight": 0.35,
-        "target_value": 350000.0,
-        "shares": 6000,
-        "actual_value": 349200.0
-      }
-    ],
-    "unallocated_cash": 650800.0,
-    "thesis_ids": ["thesis_688146_20261101"]
-  }
+    "positions_count": 2
+  },
+  "trade_tickets": [
+    {
+      "code": "688146",
+      "name": "中船特气",
+      "action": "BUY",
+      "shares": 6000,
+      "price": 58.2,
+      "amount": 349200.0,
+      "est_fee": 104.76
+    }
+  ]
 }
 ```
 
@@ -201,22 +210,22 @@ python skills/stockaskill/scripts/run.py thesis capture 600519 --market A --note
 python skills/stockaskill/scripts/run.py thesis list --market A --json
 
 # Run invalidation check
-python skills/stockaskill/scripts/run.py thesis track 600519 --market A --json
+python skills/stockaskill/scripts/run.py track start 600519 --market A --price 100 --json
 ```
 
 ---
 
-### 3.6 Macro Regime & Market Breadth (`regime` & `sentiment`)
+### 3.6 Macro Regime & Market Breadth (`market-regime`)
 
 Computes real-time market breadth (advance/decline ratio, limit up/down count) directly from DuckDB.
 
 #### Examples
 ```bash
 # Check market regime & risk budget
-python skills/stockaskill/scripts/run.py regime --market A --json
+python skills/stockaskill/scripts/run.py market-regime --market A --json
 
-# View sentiment aggregate
-python skills/stockaskill/scripts/run.py sentiment --market A --json
+# Sentiment is reported inside diagnose
+python skills/stockaskill/scripts/run.py diagnose 600519 --market A --level quick --json
 ```
 
 ---

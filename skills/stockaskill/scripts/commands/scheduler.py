@@ -76,7 +76,7 @@ def cmd_cache(args: argparse.Namespace) -> None:
             metadata={"command": "cache", "action": "cleanup"},
         )
     elif action == "engine":
-        engine = cfg_get("db_engine", "duckdb")
+        engine = type(cache.engine).__name__.removesuffix("Engine").lower()
         print(f"Active storage engine: {engine}")
         print(f"Cache path: {cache.db_path}")
         _save_report(

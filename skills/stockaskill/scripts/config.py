@@ -4,7 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, cast
 
 _DEFAULTS: Dict[str, Any] = {
     "watchlist": ["002475", "600519", "601318", "000858", "600036"],
@@ -23,6 +23,29 @@ _DEFAULTS: Dict[str, Any] = {
         "value": 0.17,
         "growth": 0.10,
     },
+    "screen_preset_weights": {
+        "momentum_enhanced": {
+            "momentum": 0.35,
+            "low_vol": 0.18,
+            "quality": 0.20,
+            "value": 0.17,
+            "growth": 0.10,
+        },
+        "low_vol": {
+            "momentum": 0.0,
+            "low_vol": 0.70,
+            "quality": 0.30,
+            "value": 0.0,
+            "growth": 0.0,
+        },
+        "deep_value": {
+            "momentum": 0.0,
+            "low_vol": 0.0,
+            "quality": 0.40,
+            "value": 0.60,
+            "growth": 0.0,
+        },
+    },
     "etf_core": [
         {"code": "510300", "name": "沪深300ETF", "target": 0.17},
         {"code": "159915", "name": "创业板ETF", "target": 0.12},
@@ -39,6 +62,7 @@ _DEFAULTS: Dict[str, Any] = {
         "buy_consensus_count": 4,
         "sell_consensus_count": 4,
     },
+    "final_decision": {"factor_weight": 0.25},
     "cache_ttl": {
         "realtime": 60,
         "daily_kline": 3600,
@@ -49,8 +73,14 @@ _DEFAULTS: Dict[str, Any] = {
         "scan_snapshot": 86400,
     },
     "daily_api_limit": 500,
-    # Storage engine: DuckDB (high-performance OLAP columnar store).
-    "db_engine": "duckdb",
+    # One logical upstream call counts once against the daily quota; retries do
+    # not consume additional quota. Failed sources back off per source.
+    "circuit_breaker": {"failure_threshold": 3, "backoff_seconds": 300},
+    # Trading-day window conversion used when a target is expressed in
+    # trading days but the upstream API only accepts calendar dates.
+    "trading_day_window_factor": 1.5,
+    "trading_day_window_padding": 15,
+    # Storage engine: DuckDB is the sole active analytical store.
     "duckdb_path": ".cache/quant_cache.duckdb",
     # Precompute daily factor snapshots after each K-line sync.
     # The selection engine reads from factor_daily_snapshot in DuckDB.
@@ -71,8 +101,15 @@ _DEFAULTS: Dict[str, Any] = {
         "repair_backoff_hours": 24,
         "snapshot_coverage_min_pct": 0.9,
         "check_max_codes": 0,
+        "limit_hit_pct": 9.5,
+        "gap_threshold_pct_a": 3.0,
+        "gap_threshold_pct_cross": 5.0,
     },
     "scan_max_candidates": 0,  # 0 = full market scan, no limit
+    "min_avg_amount_20d": 20000000,
+    "min_trade_days_20d": 15,
+    # Conservative lag from a report period end to its public availability.
+    "fundamental_publish_lag_days": 120,
     "data_readiness": {
         "analysis_history_days": 365,
         "analysis_fundamentals_max_age_days": 120,
@@ -114,7 +151,13 @@ _DEFAULTS: Dict[str, Any] = {
     "fetch_timeout": 15,  # HTTP request timeout in seconds
     "fund_metadata_completeness_default": 0.25,
     "metadata_completeness_threshold": 0.75,
-    "full_history_start_date": "20000101",
+    # Per-market cold-start baselines. A legacy scalar override is still
+    # honoured by _cold_start_date when explicitly set by a user config.
+    "full_history_start_date": {
+        "A": "2000-01-01",
+        "HK": "1995-01-01",
+        "US": "1990-01-01",
+    },
     "kline_incremental_padding_days": 30,
     "market_index_default_code": "000001",
     "market_index_default_days": 250,
@@ -148,9 +191,9 @@ _DEFAULTS: Dict[str, Any] = {
     },
     "factor_ranges": {
         "value": {
-            "A": {"pe": [5, 80], "pb": [0.5, 10], "dy": [0, 6]},
-            "HK": {"pe": [2, 60], "pb": [0.2, 8], "dy": [0, 8]},
-            "US": {"pe": [5, 100], "pb": [0.5, 15], "dy": [0, 4]},
+            "A": {"pe": [5, 80], "pb": [0.5, 10], "dy": [0, 0.06]},
+            "HK": {"pe": [2, 60], "pb": [0.2, 8], "dy": [0, 0.08]},
+            "US": {"pe": [5, 100], "pb": [0.5, 15], "dy": [0, 0.04]},
         },
         "size": {
             "A": {"mcap": [23.03, 28.73]},
@@ -402,6 +445,24 @@ def strategy_weights() -> Dict[str, float]:
     }
 
 
+def preset_factor_weights(preset: str) -> Dict[str, float]:
+    """Return a copy of the factor weights configured for *preset*.
+
+    Unknown presets fall back to ``momentum_enhanced`` so callers always
+    receive a complete, mutable weight mapping.
+
+    Args:
+        preset: Screen preset name (momentum_enhanced, low_vol, deep_value).
+
+    Returns:
+        A fresh dict of factor name to weight.
+    """
+    presets = get("screen_preset_weights", {})
+    fallback = "momentum_enhanced"
+    weights = presets.get(preset, presets.get(fallback, {})) if presets else {}
+    return dict(weights) if isinstance(weights, dict) else {}
+
+
 def get(key: str, default: Any = None) -> Any:
     """Dot-path access: get('factor_weights.value') -> 0.18."""
     parts = key.split(".")
@@ -427,4 +488,7 @@ def signal_from_score(score: float) -> str:
 
 def signal_thresholds() -> dict:
     """Return the full signal threshold config."""
-    return get("signal_thresholds", {"buy": 65, "sell": 35, "buy_consensus_count": 4})
+    return cast(
+        dict,
+        get("signal_thresholds", {"buy": 65, "sell": 35, "buy_consensus_count": 4}),
+    )

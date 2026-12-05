@@ -14,8 +14,8 @@
 ## 命令
 
 ```bash
-python stockaskill/scripts/run.py deep-diagnose 601318 --market A
-python stockaskill/scripts/run.py deep-diagnose AAPL --market US --format md
+python stockaskill/scripts/run.py diagnose 601318 --market A --level deep
+python stockaskill/scripts/run.py diagnose AAPL --market US --level deep --format md
 ```
 
 ## 与 `diagnose` 的区别
@@ -24,14 +24,14 @@ python stockaskill/scripts/run.py deep-diagnose AAPL --market US --format md
   - 保持轻量
   - 适合快速单票判断
   - 以结构化分数、bull/bear/invalidation 为主
-- `deep-diagnose`
+- `diagnose --level deep`
   - 是更重的研究复核模式
   - 增加 executive summary、variant perception、conflict matrix、next checks
   - 更适合进入 thesis capture 前的最后一轮核查
 
 ## 输出结构
 
-`deep-diagnose` 结果至少包含：
+`diagnose --level deep` 结果至少包含：
 
 - `executive_summary`
 - `variant_perception`
@@ -52,12 +52,12 @@ python stockaskill/scripts/run.py deep-diagnose AAPL --market US --format md
 
 ## 推荐使用路径
 
-1. `diagnose <CODE>` 做快速判断
-2. `deep-diagnose <CODE>` 做冲突复核
+1. `diagnose <CODE> --level quick` 做快速判断
+2. `diagnose <CODE> --level deep` 做冲突复核
 3. `thesis capture <CODE>` 留痕
 
 如果研究从主题开始，则先走：
 
 1. `theme-scan <THEME>`
-2. `deep-diagnose <TOP_CODE>`
+2. `diagnose <TOP_CODE> --level deep`
 3. `thesis capture <TOP_CODE>`

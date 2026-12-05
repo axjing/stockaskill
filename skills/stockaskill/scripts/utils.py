@@ -12,6 +12,7 @@ import os
 import sys
 from contextlib import contextmanager
 from datetime import datetime
+from typing import Any, cast
 
 
 @contextmanager
@@ -77,30 +78,37 @@ def diversify_by_board(
     candidates: list,
     code_key: str = "code",
     max_per_board: int = 3,
+    market: str = "A",
 ) -> list:
-    """Select candidates ensuring board diversity.
+    """Select candidates ensuring A-share board diversity.
 
     No more than ``max_per_board`` stocks from the same A-share board
-    (SH/STAR/SZ/SME/GEM/BJ). HK/US stocks are always accepted.
+    (SH/STAR/SZ/SME/GEM/BJ). HK/US stocks are always accepted, and their
+    codes must never be classified into A-share boards.
 
     Args:
         candidates: List of dicts or objects with a code field.
         code_key: Key/attribute name for the stock code.
         max_per_board: Max picks per board.
+        market: Market of the candidates (A/HK/US/FUND).
 
     Returns:
         Filtered list preserving original order within board limits.
     """
     from collections import Counter
 
+    if market != "A":
+        return list(candidates)
+
     result = []
     board_counts: Counter = Counter()
     for item in candidates:
-        code = item.get(code_key, "") if isinstance(item, dict) else getattr(item, code_key, "")
-        board = _board(code, "A")
-        if board in ("HK", "US"):
-            result.append(item)
-        elif board_counts[board] < max_per_board:
+        if isinstance(item, dict):
+            code = item.get(code_key, "")
+        else:
+            code = getattr(item, code_key, "")
+        board = _board(code, market)
+        if board_counts[board] < max_per_board:
             board_counts[board] += 1
             result.append(item)
     return result
@@ -277,7 +285,7 @@ def is_suspended(code: str, kline_data: list | None) -> bool:
 def safe_float(val: object, default: float = 0.0) -> float:
     """Safely convert to float."""
     try:
-        return float(val)
+        return float(cast(Any, val))
     except (TypeError, ValueError):
         return default
 
@@ -285,7 +293,7 @@ def safe_float(val: object, default: float = 0.0) -> float:
 def safe_int(val: object, default: int = 0) -> int:
     """Safely convert to int."""
     try:
-        return int(float(val))
+        return int(float(cast(Any, val)))
     except (TypeError, ValueError):
         return default
 

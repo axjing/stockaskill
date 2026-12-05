@@ -19,27 +19,13 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Set
 
-_MIN_PYTHON = (3, 10)
+from python_compat import require_supported_python
+
 _PATH_CODE_PATTERN = re.compile(
     r"`((?:references|scripts|agents|assets)/[^`\s]+)`"
 )
 
-
-def _require_supported_python() -> None:
-    """Exit early with a clear message on unsupported Python versions."""
-    if sys.version_info >= _MIN_PYTHON:
-        return
-    required = ".".join(str(part) for part in _MIN_PYTHON)
-    current = ".".join(str(part) for part in sys.version_info[:3])
-    print(
-        "stockaskill validation requires Python >= "
-        f"{required}; current interpreter is {current}.",
-        file=sys.stderr,
-    )
-    raise SystemExit(1)
-
-
-_require_supported_python()
+require_supported_python("stockaskill validation")
 
 
 def _parse_frontmatter(text: str) -> Optional[dict]:
@@ -123,11 +109,6 @@ def main() -> None:
         nargs="?",
         default=".",
         help="Skill directory or '-' for stdin",
-    )
-    parser.add_argument(
-        "--dir",
-        dest="dir_alt",
-        help="(deprecated) use positional arg instead",
     )
     args = parser.parse_args()
 

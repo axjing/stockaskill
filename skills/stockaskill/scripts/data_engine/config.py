@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from cache import get_cache
 from config import get as cfg_get
@@ -41,10 +41,27 @@ def _market_supports_fundamentals(market: str) -> bool:
 def _cold_start_date(market: str) -> str:
     """Return market-specific cold start baseline date.
 
-    Matches SKILL.md: A: 2000-01-01, HK: 1995-01-01, US: 1990-01-01.
+    Per-market overrides take precedence. A legacy scalar override is honoured
+    only when a user explicitly changed it away from the built-in A-share
+    baseline, so HK/US keep their own 1995/1990 defaults.
+
+    Args:
+        market: Market identifier (A, HK, US, FUND).
+
+    Returns:
+        Normalized YYYY-MM-DD baseline date string.
     """
     defaults = {"A": "2000-01-01", "HK": "1995-01-01", "US": "1990-01-01"}
-    return cfg_get("full_history_start_date", defaults.get(market, "20000101"))
+    fallback = defaults.get(market, defaults["A"])
+    per_market = cfg_get(f"full_history_start_date.{market}", "")
+    if per_market:
+        return str(per_market)
+    legacy = cfg_get("full_history_start_date", "")
+    if isinstance(legacy, dict):
+        return str(legacy.get(market, fallback))
+    if legacy and str(legacy).replace("-", "") != "20000101":
+        return str(legacy)
+    return fallback
 
 
 # -- Output suppression for noisy libraries ---------------------------------
@@ -93,15 +110,15 @@ def _api_call(api_name: str):
     def decorator(func):
         def wrapper(*args, **kwargs):
             global _api_limit_exhausted
+            # One logical upstream call consumes exactly one quota unit.
+            # Retries are transport-level attempts, not new logical calls.
+            if not _cache.record_api_call(api_name):
+                raise RuntimeError(
+                    f"Daily API limit reached ({_daily_api_limit}) for {api_name}"
+                )
             last_exc: Exception | None = None
             for attempt in range(_retry_max):
                 try:
-                    # Check and record API usage against daily limit
-                    if not _cache.record_api_call(api_name):
-                        raise RuntimeError(
-                            f"Daily API limit ({_daily_api_limit}) "
-                            f"exceeded for {api_name}"
-                        )
                     time.sleep(_interval[0])
                     result = func(*args, **kwargs)
                     return result
@@ -148,6 +165,72 @@ def _api_call(api_name: str):
 def is_api_limit_exhausted() -> bool:
     """Return True if any API limit was hit during this session."""
     return _api_limit_exhausted
+
+
+# -- Per-source circuit breaker with persistent backoff ----------------------
+
+
+_breaker_lock = threading.RLock()
+_breakers: Dict[str, Dict[str, float]] = {}
+
+
+def _breaker_config() -> tuple[int, int]:
+    """Return (failure_threshold, backoff_seconds) from config."""
+    block = cfg_get("circuit_breaker", {})
+    if not isinstance(block, dict):
+        block = {}
+    return (
+        int(block.get("failure_threshold", 3)),
+        int(block.get("backoff_seconds", 300)),
+    )
+
+
+def _breaker_state(source: str) -> Dict[str, float]:
+    """Return the in-memory breaker state, seeded from kv_store on first use."""
+    with _breaker_lock:
+        state = _breakers.get(source)
+        if state is None:
+            stored = _cache.kv_get(f"circuit_breaker:{source}") or {}
+            if not isinstance(stored, dict):
+                stored = {}
+            state = {
+                "failures": float(stored.get("failures", 0) or 0),
+                "next_allowed": float(stored.get("next_allowed", 0) or 0),
+            }
+            _breakers[source] = state
+        return state
+
+
+def source_available(source: str) -> bool:
+    """Return True when *source* is not currently backed off."""
+    state = _breaker_state(source)
+    with _breaker_lock:
+        return state["next_allowed"] <= time.time()
+
+
+def record_source_failure(source: str) -> None:
+    """Count one logical failure and open the breaker at the configured limit."""
+    threshold, backoff_seconds = _breaker_config()
+    state = _breaker_state(source)
+    with _breaker_lock:
+        state["failures"] += 1
+        if state["failures"] >= threshold:
+            state["next_allowed"] = time.time() + backoff_seconds
+            state["failures"] = 0
+        _cache.kv_set(
+            f"circuit_breaker:{source}",
+            dict(state),
+            ttl=max(backoff_seconds * 2, 3600),
+        )
+
+
+def record_source_success(source: str) -> None:
+    """Reset failure/backoff state after a successful upstream call."""
+    state = _breaker_state(source)
+    with _breaker_lock:
+        state["failures"] = 0
+        state["next_allowed"] = 0.0
+        _cache.kv_set(f"circuit_breaker:{source}", dict(state), ttl=3600)
 
 
 # -- Data source: AKShare (primary) -----------------------------------------
