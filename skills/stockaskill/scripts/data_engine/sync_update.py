@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Sequence
 
 from cache import CacheManager, get_cache
+from config import get as cfg_get
 from utils import normalize_code_for_market
 
 from data_engine.config import _cold_start_date
@@ -110,6 +111,33 @@ def compute_incremental_fetch_window(
     return start_date, target_today
 
 
+def _is_checked_or_inactive(
+    cache: CacheManager,
+    code: str,
+    market: str,
+    target_today: str,
+    latest_date: Optional[str],
+) -> bool:
+    """Return True if symbol was recently confirmed up-to-date or is inactive."""
+    try:
+        checked = cache.kv_get_str(f"sync_checked:history:{market}:{code}")
+        if isinstance(checked, str) and checked >= target_today:
+            return True
+    except Exception:
+        pass
+    if latest_date:
+        try:
+            rows = cache.engine.fetchall(
+                "SELECT is_active FROM stock_pool WHERE market=? AND code=? LIMIT 1",
+                (market, code),
+            )
+            if rows and not bool(rows[0].get("is_active", 1)):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def update_symbol_incremental(
     code: str,
     market: str = "A",
@@ -134,7 +162,9 @@ def update_symbol_incremental(
         latest_date, market, padding_days
     )
 
-    if start_date is None:
+    if start_date is None or _is_checked_or_inactive(
+        cache, canonical_code, market, target_today, latest_date
+    ):
         try:
             from data_engine.helpers import _upsert_symbol_sync_state
 
@@ -158,33 +188,86 @@ def update_symbol_incremental(
             "message": "Local cache is already up to date.",
         }
 
+    from data_engine import kline as kline_mod
     from data_engine.kline import _fetch_kline
 
     raw_rows = _fetch_kline(canonical_code, market, start_date, target_today)
+    fetch_failed = (
+        not raw_rows and getattr(kline_mod, "last_kline_fetch_failed", lambda: False)()
+    )
     if not raw_rows:
+        if not fetch_failed and latest_date:
+            try:
+                cooldown = int(
+                    cfg_get("sync_no_new_data_cooldown_seconds", 21600) or 21600
+                )
+                cache.kv_set_str(
+                    f"sync_checked:history:{market}:{canonical_code}",
+                    target_today,
+                    ttl=cooldown,
+                )
+            except Exception:
+                pass
         return {
             "code": canonical_code,
             "market": market,
-            "status": "no_new_data",
+            "status": "failed" if fetch_failed else "no_new_data",
             "latest_date": latest_date,
             "fetched_rows": 0,
             "validated_rows": 0,
             "rejected_rows": 0,
             "message": (
-                f"No remote records returned for range {start_date} to {target_today}."
+                f"Upstream sources failed for range {start_date} to {target_today}."
+                if fetch_failed
+                else (
+                    f"No remote records returned for range "
+                    f"{start_date} to {target_today}."
+                )
             ),
         }
 
     valid_rows = [r for r in raw_rows if validate_ohlc_record(r)]
     rejected_count = len(raw_rows) - len(valid_rows)
+    rebased = False
 
     if valid_rows:
+        from data_engine.helpers import detect_qfq_rebase_needed
+
+        rebase_start = detect_qfq_rebase_needed(
+            cache, canonical_code, market, valid_rows
+        )
+        if rebase_start and rebase_start < start_date:
+            rebased_raw = _fetch_kline(
+                canonical_code, market, rebase_start, target_today
+            )
+            rebased_valid = [r for r in rebased_raw if validate_ohlc_record(r)]
+            if rebased_valid:
+                logger.info(
+                    "Detected qfq adjustment drift for %s (%s); rebased from %s",
+                    canonical_code,
+                    market,
+                    rebase_start,
+                )
+                raw_rows = rebased_raw
+                valid_rows = rebased_valid
+                rejected_count = len(raw_rows) - len(valid_rows)
+                rebased = True
+
         for r in valid_rows:
             r.setdefault("market", market)
             r.setdefault("code", canonical_code)
         cache.upsert_daily_price(valid_rows)
 
     new_latest = get_symbol_watermark(canonical_code, market)
+    try:
+        cooldown = int(cfg_get("sync_no_new_data_cooldown_seconds", 21600) or 21600)
+        cache.kv_set_str(
+            f"sync_checked:history:{market}:{canonical_code}",
+            target_today,
+            ttl=cooldown,
+        )
+    except Exception:
+        pass
     try:
         from data_engine.helpers import _upsert_symbol_sync_state
 
@@ -216,6 +299,7 @@ def update_symbol_incremental(
         "fetched_rows": len(raw_rows),
         "validated_rows": len(valid_rows),
         "rejected_rows": rejected_count,
+        "rebased": rebased,
         "message": (
             f"Successfully updated {len(valid_rows)} records "
             f"(rejected: {rejected_count})."
@@ -264,8 +348,10 @@ def update_symbols_batch(
                 updated_count += 1
                 total_valid_rows += res.get("validated_rows", 0)
                 total_rejected_rows += res.get("rejected_rows", 0)
-            elif res.get("status") == "up_to_date":
+            elif res.get("status") in ("up_to_date", "no_new_data"):
                 up_to_date_count += 1
+            elif res.get("status") == "failed":
+                failed_count += 1
         except Exception as exc:
             logger.error("Failed incremental update for %s: %s", code, exc)
             failed_count += 1

@@ -528,3 +528,97 @@ class TestCacheManager:
         cache.upsert_daily_price(rows)
         removed = cache.cleanup(max_age_days=30, max_size_mb=0)
         assert "daily_price" in removed
+
+    def test_bulk_upsert_dedupes_and_preserves_nulls(self, cache):
+        rows = [
+            {
+                "market": "A",
+                "code": "600519",
+                "date": f"2026-01-{day:02d}",
+                "publish_date": "2026-04-30",
+                "pe_ttm": 20.0 + day,
+                "ps_ttm": None,
+            }
+            for day in range(1, 16)
+        ]
+        # Duplicate PK inside same batch -> latest value must win cleanly
+        rows.append(
+            {
+                "market": "A",
+                "code": "600519",
+                "date": "2026-01-15",
+                "publish_date": "2026-04-30",
+                "pe_ttm": 99.5,
+                "ps_ttm": None,
+            }
+        )
+        cache.upsert_factor_snapshot(rows)
+        snap = cache.get_factor_snapshot_as_of("600519", "A", "2026-05-01")
+        assert snap is not None
+        assert snap["pe_ttm"] == 99.5
+        assert snap["ps_ttm"] is None
+
+    def test_stock_pool_rejects_and_cleans_empty_codes(self, cache):
+        cache.upsert_stock_pool(
+            [
+                {"market": "HK", "code": "", "name": "BadRow"},
+                {"market": "HK", "code": "00700", "name": "Tencent"},
+            ]
+        )
+        pool = cache.get_stock_pool("HK")
+        assert [row["code"] for row in pool] == ["00700"]
+
+        # Simulate legacy empty-code row and verify cleanup removes it
+        cache.engine.execute(
+            "INSERT INTO stock_pool (market, code, name) VALUES ('HK', '', '')"
+        )
+        removed = cache.cleanup()
+        assert removed["stock_pool_invalid"] == 1
+
+    def test_bulk_readers_and_financial_report_fallback(self, cache):
+        cache.upsert_daily_price(
+            [
+                {
+                    "market": "A",
+                    "code": "600000",
+                    "date": "2026-05-15",
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.8,
+                    "close": 10.2,
+                    "volume": 1000.0,
+                    "amount": 10200.0,
+                },
+                {
+                    "market": "A",
+                    "code": "600001",
+                    "date": "2026-05-15",
+                    "open": 20.0,
+                    "high": 20.5,
+                    "low": 19.8,
+                    "close": 20.2,
+                    "volume": 2000.0,
+                    "amount": 40400.0,
+                },
+            ]
+        )
+        cache.upsert_financial_report(
+            [
+                {
+                    "market": "A",
+                    "code": "600000",
+                    "report_date": "2026-03-31",
+                    "publish_date": "2026-04-30",
+                    "roe": 0.18,
+                }
+            ]
+        )
+        prices = cache.get_daily_price_bulk(
+            "A", start_date="2026-05-01", end_date="2026-05-20"
+        )
+        assert sorted(prices.keys()) == ["600000", "600001"]
+        funds = cache.get_factor_snapshot_as_of_bulk("A", "2026-05-15")
+        assert funds["600000"]["roe"] == 0.18
+        single = cache.get_factor_snapshot_as_of("600000", "A", "2026-05-15")
+        assert single is not None
+        assert single["roe"] == 0.18

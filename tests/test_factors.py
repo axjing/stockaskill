@@ -231,3 +231,52 @@ class TestFactorNormalize:
 
     def test_normalize_empty(self):
         assert Factor._normalize({}) == {}
+
+
+class TestMissingFundamentalNullSemantics:
+    """Ensure missing (None) metrics are not treated as zero values."""
+
+    def test_value_factor_missing_metrics_neutral(self):
+        vf = ValueFactor()
+        assert vf.compute({}, []) == 0.5
+        assert (
+            vf.compute({"pe_ttm": None, "pb": None, "dividend_yield": None}, []) == 0.5
+        )
+
+    def test_quality_factor_missing_debt_not_rewarded(self):
+        qf = QualityFactor()
+        # Missing all fields -> neutral 0.5, not inflated by debt=0 -> 1.0
+        assert qf.compute({}, []) == 0.5
+        score_missing_debt = qf.compute({"roe": 0.10, "debt_ratio": None}, [])
+        score_zero_debt = qf.compute({"roe": 0.10, "debt_ratio": 0.0}, [])
+        assert score_zero_debt > score_missing_debt
+
+    def test_fscore_does_not_reward_missing_debt_ratio(self):
+        from factors.composite import CompositeAnalyzer
+
+        assert CompositeAnalyzer._compute_fscore({}, []) == 0
+        assert CompositeAnalyzer._compute_fscore({"debt_ratio": None}, []) == 0
+        assert CompositeAnalyzer._compute_fscore({"debt_ratio": 0.3}, []) == 1
+
+    def test_cache_preserves_null_fundamentals(self, tmp_path):
+        from cache import CacheManager
+
+        db = CacheManager(tmp_path / "null_fund.duckdb")
+        db.upsert_factor_snapshot(
+            [
+                {
+                    "market": "A",
+                    "code": "600519",
+                    "date": "2026-03-31",
+                    "publish_date": "2026-04-30",
+                    "pe_ttm": 22.5,
+                    "ps_ttm": None,
+                    "debt_ratio": None,
+                }
+            ]
+        )
+        snap = db.get_latest_factor_snapshot("600519", market="A")
+        assert snap is not None
+        assert snap["pe_ttm"] == 22.5
+        assert snap["ps_ttm"] is None
+        assert snap["debt_ratio"] is None

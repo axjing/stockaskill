@@ -47,6 +47,27 @@ def _earliest_date(rows: List[Dict[str, Any]], field: str = "date") -> str:
     return values[0] if values else ""
 
 
+def _as_date_str(value: Any) -> str:
+    """Return a stripped date string only when *value* is a real str."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _symbol_is_inactive(code: str, market: str) -> bool:
+    """Return True when stock_pool explicitly marks *code* as inactive/delisted."""
+    try:
+        from cache import get_cache
+
+        rows = get_cache().engine.fetchall(
+            "SELECT is_active FROM stock_pool WHERE market=? AND code=? LIMIT 1",
+            (market, code),
+        )
+        if rows:
+            return not bool(rows[0].get("is_active", 1))
+    except Exception:
+        pass
+    return False
+
+
 class IncrementalCacheFetcher(ABC):
     """Base class that encodes the incremental cache-fetch lifecycle.
 
@@ -83,22 +104,88 @@ class IncrementalCacheFetcher(ABC):
         """Fetch new data from upstream for [start, end]. Return empty on failure."""
         ...
 
-    def _listing_start(self, baseline: str) -> str:
-        """Return the later of the market baseline and the symbol listing date."""
-        try:
-            from data_engine.pool import get_stock_pool
+    def _data_kind(self) -> str:
+        """Return cache data-kind label for sync confirmation tracking."""
+        return "data"
 
-            pool_row = next(
-                (
-                    row
-                    for row in get_stock_pool(self._market())
-                    if str(row.get("code", "")) == self.code
-                ),
-                {},
+    def _entity_code(self) -> str:
+        """Return the identifier used in sync-confirmation keys."""
+        return getattr(self, "code", "") or getattr(self, "index_code", "")
+
+    def _sync_checked_key(self) -> str:
+        return (
+            f"sync_checked:{self._data_kind()}:{self._market()}:{self._entity_code()}"
+        )
+
+    def _early_checked_key(self) -> str:
+        return f"sync_early:{self._data_kind()}:{self._market()}:{self._entity_code()}"
+
+    def _is_checked_through(self, target_date: str) -> bool:
+        """Return True if *target_date* was recently confirmed via upstream."""
+        if not target_date:
+            return False
+        try:
+            from cache import get_cache
+
+            checked = _as_date_str(get_cache().kv_get_str(self._sync_checked_key()))
+            return bool(checked and checked >= target_date)
+        except Exception:
+            return False
+
+    def _mark_checked_through(self, target_date: str) -> None:
+        """Record that upstream was checked through *target_date*."""
+        if not target_date:
+            return
+        try:
+            from cache import get_cache
+
+            cooldown = int(cfg_get("sync_no_new_data_cooldown_seconds", 21600) or 21600)
+            get_cache().kv_set_str(self._sync_checked_key(), target_date, ttl=cooldown)
+        except Exception:
+            pass
+
+    def _is_early_checked(self, target_start: str) -> bool:
+        """Return True if upstream confirmed no older bars before *target_start*."""
+        if not target_start:
+            return False
+        try:
+            from cache import get_cache
+
+            checked_start = _as_date_str(
+                get_cache().kv_get_str(self._early_checked_key())
             )
-            list_date = str(pool_row.get("list_date", "") or "")[:10]
-            if list_date > baseline:
-                return list_date
+            return bool(checked_start and checked_start <= target_start)
+        except Exception:
+            return False
+
+    def _mark_early_checked(self, target_start: str) -> None:
+        """Persist that no bars exist before the cached earliest date."""
+        if not target_start:
+            return
+        try:
+            from cache import get_cache
+
+            ttl = int(
+                cfg_get("sync_early_checked_ttl_seconds", 86400 * 30) or 86400 * 30
+            )
+            get_cache().kv_set_str(self._early_checked_key(), target_start, ttl=ttl)
+        except Exception:
+            pass
+
+    def _listing_start(self, baseline: str) -> str:
+        """Return the later of the market baseline and cached listing date."""
+        try:
+            from cache import get_cache
+
+            cache = get_cache()
+            rows = cache.engine.fetchall(
+                "SELECT list_date FROM stock_pool WHERE market=? AND code=? LIMIT 1",
+                (self._market(), self.code),
+            )
+            if rows:
+                list_date = str(rows[0].get("list_date", "") or "")[:10]
+                if list_date > baseline:
+                    return list_date
         except Exception:  # pragma: no cover - metadata is best-effort
             pass
         return baseline
@@ -108,9 +195,15 @@ class IncrementalCacheFetcher(ABC):
         try:
             from cache import get_cache
 
-            return get_cache()._trading_day_cutoff(days, market=self._market())
+            cutoff = get_cache()._trading_day_cutoff(days, market=self._market())
+            if isinstance(cutoff, str) and cutoff:
+                return cutoff
         except Exception:  # pragma: no cover - cache is normally available
-            return self._trading_cutoff(days)
+            pass
+        factor = float(cfg_get("trading_day_window_factor", 1.5))
+        padding = int(cfg_get("trading_day_window_padding", 15))
+        span = int(days * factor) + padding
+        return (datetime.now() - timedelta(days=span)).strftime("%Y-%m-%d")
 
     def is_cache_fresh(
         self,
@@ -119,24 +212,26 @@ class IncrementalCacheFetcher(ABC):
         force_refresh: bool,
         full_history: bool = False,
     ) -> bool:
-        """Return True if cache is sufficient and can skip the API call.
-
-        Default: cached rows >= days AND latest date == today.
-        Override for TTL-based checks (e.g. fundamentals staleness).
-        """
+        """Return True if cache is sufficient and can skip the API call."""
         if not cached or force_refresh:
-            return False
-        if len(cached) < days:
             return False
         latest = _latest_date(cached)
         if not latest:
             return False
-        # Normalize both dates to YYYY-MM-DD for comparison
         latest_dt = _safe_parse_date(latest)
         if latest_dt is None:
             return False
         today_str = _latest_trading_day(self._market()) or _date_str(datetime.now())
-        return _date_str(latest_dt) == today_str
+        tail_fresh = (_date_str(latest_dt) >= today_str) or self._is_checked_through(
+            today_str
+        )
+        if not tail_fresh:
+            return False
+        if len(cached) >= days:
+            return True
+        earliest = _earliest_date(cached)
+        cutoff = self._trading_cutoff(days)
+        return bool(earliest and earliest <= cutoff) or self._is_early_checked(cutoff)
 
     def compute_fetch_range(
         self,
@@ -245,6 +340,8 @@ class IncrementalCacheFetcher(ABC):
         Returns cached rows (sliced to ``days``) after attempting to
         fill any gaps from the upstream source.
         """
+        self._last_fetch_called = False
+        self._last_fetch_failed = False
         cached = self.read_cached()
 
         if cached_only:
@@ -259,13 +356,30 @@ class IncrementalCacheFetcher(ABC):
             # Full history already covered â?skip fetch
             return cached[:days] if days else cached
 
-        new_rows = self.fetch(start, end)
+        self._last_fetch_called = True
+        try:
+            new_rows = self.fetch(start, end)
+        except Exception:
+            self._last_fetch_failed = True
+            return cached[:days] if cached else []
+
+        today_str = _latest_trading_day(self._market()) or _date_str(datetime.now())
         if new_rows:
             self.write_cached(new_rows)
+            if not self._last_fetch_failed and end and end >= today_str:
+                self._mark_checked_through(today_str)
             cached = self.read_cached()
-        elif not cached:
-            # Fetch returned zero rows and we have nothing cached either
-            cached = self.read_cached()  # double-check after upsert attempt
+        else:
+            if not self._last_fetch_failed and cached and end and end >= today_str:
+                self._mark_checked_through(today_str)
+            if not cached:
+                cached = self.read_cached()
+
+        if not self._last_fetch_failed and start and end and end < today_str:
+            early_window_end = _date_str(_parse_date_or_now(start) + timedelta(days=14))
+            earliest_after = _earliest_date(cached)
+            if not new_rows or (earliest_after and earliest_after > early_window_end):
+                self._mark_early_checked(start)
 
         return cached[:days] if cached else []
 
@@ -295,16 +409,39 @@ class KlineFetcher(IncrementalCacheFetcher):
 
     def write_cached(self, rows: List[Dict[str, Any]]) -> None:
         from cache import get_cache
+        from data_engine.helpers import detect_qfq_rebase_needed
 
+        cache = get_cache()
+        row_dates = [str(r.get("date", "")).strip()[:10] for r in rows if r.get("date")]
+        min_new = min(row_dates) if row_dates else ""
+        max_new = max(row_dates) if row_dates else ""
+        rebase_start = detect_qfq_rebase_needed(cache, self.code, self.market, rows)
+        if rebase_start and min_new and rebase_start < min_new:
+            rebased = self.fetch(rebase_start, max_new)
+            if rebased:
+                logging.getLogger(__name__).info(
+                    "Detected qfq adjustment drift for %s (%s); rebased from %s",
+                    self.code,
+                    self.market,
+                    rebase_start,
+                )
+                rows = rebased
         if self._detect_quality:
             rows = self._detect_quality(rows, self.market)
-        get_cache().upsert_daily_price(rows)
+        cache.upsert_daily_price(rows)
+
+    def _data_kind(self) -> str:
+        return "history"
 
     def fetch(self, start: str, end: str) -> List[Dict[str, Any]]:
         """Import the existing _fetch_kline from data_engine."""
         from data_engine import _fetch_kline
+        from data_engine import kline as kline_mod
 
-        return _fetch_kline(self.code, self.market, start, end)
+        rows = _fetch_kline(self.code, self.market, start, end)
+        if not rows and getattr(kline_mod, "last_kline_fetch_failed", lambda: False)():
+            self._last_fetch_failed = True
+        return rows
 
     def _market(self) -> str:
         return self.market
@@ -318,78 +455,50 @@ class KlineFetcher(IncrementalCacheFetcher):
     ) -> bool:
         """Check freshness using DB-level query instead of loading all rows.
 
-        When full_history=True, also verify that local data spans from
-        the cold-start date to today, not just that the latest row is recent.
+        Avoids false misses from non-trading suspensions, newly listed symbols
+        with fewer than *days* sessions, or inactive/delisted symbols.
         """
         if force_refresh:
             return False
         from cache import get_cache
 
         cache = get_cache()
-        latest = cache.get_latest_date(self.code, market=self.market)
+        latest = _as_date_str(cache.get_latest_date(self.code, market=self.market))
         if not latest:
             return False
-        if len(cached) < days:
+
+        today_str = _latest_trading_day(self._market()) or _date_str(datetime.now())
+        tail_fresh = (
+            latest >= today_str
+            or self._is_checked_through(today_str)
+            or _symbol_is_inactive(self.code, self.market)
+        )
+        if not tail_fresh:
             return False
 
+        earliest = _as_date_str(cache.get_earliest_date(self.code, market=self.market))
         if not full_history:
-            today_str = _latest_trading_day(self._market()) or _date_str(datetime.now())
-            return latest == today_str
+            if len(cached) >= days:
+                return True
+            cutoff = self._trading_cutoff(days)
+            effective_cutoff = self._listing_start(cutoff)
+            effective_end = _date_str(
+                _parse_date_or_now(effective_cutoff) + timedelta(days=14)
+            )
+            return bool(earliest and earliest <= effective_end) or (
+                self._is_early_checked(effective_cutoff)
+            )
 
-        # Full-history mode: verify data spans from cold-start to today.
-        today_str = _latest_trading_day(self._market()) or _date_str(datetime.now())
         target_start = _cold_start_date(self._market())
         if len(target_start) == 8 and target_start.isdigit():
             target_start = f"{target_start[:4]}-{target_start[4:6]}-{target_start[6:8]}"
-        # Allow 14-day padding for cold start to account for weekends/holidays.
-        _cold_start_end = _date_str(
-            _parse_date_or_now(target_start) + timedelta(days=14)
-        )
-        if latest != today_str:
-            return False
-
-        # A symbol listed after the market cold start can never have rows
-        # before its listing date; do not re-fetch history that cannot exist.
         effective_start = self._listing_start(target_start)
         effective_end = _date_str(
             _parse_date_or_now(effective_start) + timedelta(days=14)
         )
-        earliest = cache.get_earliest_date(self.code, market=self.market)
-        if not earliest or earliest > max(_cold_start_end, effective_end):
-            return False
-
-        # Check for gaps using trade_calendar
-        with cache._conn() as conn:
-            row = conn.execute(
-                """SELECT
-                    (SELECT COUNT(*) FROM trade_calendar
-                     WHERE market=?
-                       AND date BETWEEN (
-                           SELECT MIN(date) FROM daily_price WHERE market=? AND code=?
-                       )
-                       AND (
-                           SELECT MAX(date) FROM daily_price WHERE market=? AND code=?
-                       )
-                    ) as expected,
-                    COUNT(*) as actual
-                FROM daily_price
-                WHERE market=? AND code=?
-                """,
-                (
-                    self.market,
-                    self.market,
-                    self.code,
-                    self.market,
-                    self.code,
-                    self.market,
-                    self.code,
-                ),
-            ).fetchone()
-
-        if row and row[0] > 0 and row[1] < row[0]:
-            return False
-
-        return True
+        return bool(earliest and earliest <= effective_end) or self._is_early_checked(
+            effective_start
+        )
 
     def compute_fetch_range(
         self,
@@ -404,12 +513,24 @@ class KlineFetcher(IncrementalCacheFetcher):
         if full_history:
             return self._full_history_range(cached, padding, today_str)
 
-        # Use DB-level latest date instead of scanning all rows in Python
         from cache import get_cache
 
-        latest = get_cache().get_latest_date(self.code, market=self.market)
+        cache = get_cache()
+        latest = _as_date_str(cache.get_latest_date(self.code, market=self.market))
+        earliest = _as_date_str(cache.get_earliest_date(self.code, market=self.market))
 
         if latest:
+            tail_fresh = (
+                latest >= today_str
+                or self._is_checked_through(today_str)
+                or _symbol_is_inactive(self.code, self.market)
+            )
+            if tail_fresh and len(cached) < days and earliest:
+                cutoff = self._trading_cutoff(days)
+                effective_cutoff = self._listing_start(cutoff)
+                early_dt = _safe_parse_date(earliest)
+                if early_dt:
+                    return effective_cutoff, _date_str(early_dt + timedelta(days=3))
             latest_dt = _safe_parse_date(latest)
             if latest_dt:
                 start = _date_str(latest_dt - timedelta(days=padding))
@@ -426,13 +547,11 @@ class KlineFetcher(IncrementalCacheFetcher):
         padding: int,
         today_str: str,
     ) -> tuple:
-        """Compute full-history range using DB-level MIN/MAX."""
+        """Compute full-history range using DB-level MIN/MAX without full re-pulls."""
         target_start = _cold_start_date(self._market())
-        # Normalize to YYYY-MM-DD for consistent comparison with DB dates.
         if len(target_start) == 8 and target_start.isdigit():
             target_start = f"{target_start[:4]}-{target_start[4:6]}-{target_start[6:8]}"
         target_start = self._listing_start(target_start)
-        # Allow 14-day padding for cold start to account for weekends/holidays.
         _cold_start_end = _date_str(
             _parse_date_or_now(target_start) + timedelta(days=14)
         )
@@ -440,53 +559,41 @@ class KlineFetcher(IncrementalCacheFetcher):
         if not cached:
             return target_start, today_str
 
-        # Use DB-level queries instead of scanning rows
         from cache import get_cache
 
         cache = get_cache()
-        local_earliest = cache.get_earliest_date(self.code, market=self.market) or ""
-        local_latest = cache.get_latest_date(self.code, market=self.market) or ""
+        local_earliest = _as_date_str(
+            cache.get_earliest_date(self.code, market=self.market)
+        )
+        local_latest = _as_date_str(
+            cache.get_latest_date(self.code, market=self.market)
+        )
 
         # Already fully covered â?nothing to fetch
-        if (
-            local_earliest
-            and local_latest
-            and local_earliest <= _cold_start_end
-            and local_latest == today_str
-        ):
+        early_fresh = bool(
+            local_earliest and local_earliest <= _cold_start_end
+        ) or self._is_early_checked(target_start)
+        tail_fresh = bool(
+            local_latest
+            and (
+                local_latest >= today_str
+                or self._is_checked_through(today_str)
+                or _symbol_is_inactive(self.code, self.market)
+            )
+        )
+        if early_fresh and tail_fresh:
             return None, None
 
-        needs_early = local_earliest > _cold_start_end if local_earliest else True
-        needs_latest = local_latest < today_str if local_latest else True
-
-        if needs_early and needs_latest:
-            early_dt = _safe_parse_date(local_earliest)
-            latest_dt = _safe_parse_date(local_latest)
-            if early_dt and latest_dt:
-                with cache._conn() as conn:
-                    query = (
-                        "SELECT (SELECT COUNT(*) FROM trade_calendar "
-                        "WHERE market=? AND date BETWEEN ? AND ?) as expected, "
-                        "COUNT(*) as actual FROM daily_price WHERE market=? AND code=?"
-                    )
-                    row = conn.execute(
-                        query,
-                        (self.market, target_start, today_str, self.market, self.code),
-                    ).fetchone()
-                if row and row[0] > 0 and row[1] < row[0]:
-                    return target_start, today_str
-                return target_start, _date_str(early_dt + timedelta(days=3))
-            return target_start, today_str
-        elif needs_early:
+        if not early_fresh:
             early_dt = _safe_parse_date(local_earliest)
             if early_dt:
                 return target_start, _date_str(early_dt + timedelta(days=3))
             return target_start, today_str
-        else:
-            latest_dt = _safe_parse_date(local_latest)
-            if latest_dt:
-                return _date_str(latest_dt - timedelta(days=padding)), today_str
-            return _date_str(datetime.now() - timedelta(days=365 + 30)), today_str
+
+        latest_dt = _safe_parse_date(local_latest)
+        if latest_dt:
+            return _date_str(latest_dt - timedelta(days=padding)), today_str
+        return _date_str(datetime.now() - timedelta(days=365 + 30)), today_str
 
 
 def get_kline_incremental(
@@ -519,6 +626,12 @@ class FundNavFetcher(IncrementalCacheFetcher):
     def __init__(self, code: str, days: int = 365) -> None:
         self.code = code
         self._days = days
+
+    def _data_kind(self) -> str:
+        return "nav"
+
+    def _market(self) -> str:
+        return "FUND"
 
     def read_cached(self) -> List[Dict[str, Any]]:
         from cache import get_cache
@@ -625,6 +738,36 @@ class MarketIndexFetcher(IncrementalCacheFetcher):
     def __init__(self, index_code: str, days: int = 250) -> None:
         self.index_code = index_code
         self._days = days
+
+    def _data_kind(self) -> str:
+        return "index"
+
+    def is_cache_fresh(
+        self,
+        cached: List[Dict[str, Any]],
+        days: int,
+        force_refresh: bool,
+        full_history: bool = False,
+    ) -> bool:
+        """Check index freshness via latest date without re-pulling short indices."""
+        if force_refresh or not cached:
+            return False
+        from cache import get_cache
+
+        latest = _as_date_str(get_cache().get_latest_market_index_date(self.index_code))
+        if not latest:
+            latest = _latest_date(cached)
+        if not latest:
+            return False
+        today_str = _latest_trading_day(self._market()) or _date_str(datetime.now())
+        tail_fresh = (latest >= today_str) or self._is_checked_through(today_str)
+        if not tail_fresh:
+            return False
+        if len(cached) >= days:
+            return True
+        cutoff = self._trading_cutoff(days)
+        earliest = _earliest_date(cached)
+        return bool(earliest and earliest <= cutoff) or self._is_early_checked(cutoff)
 
     def read_cached(self) -> List[Dict[str, Any]]:
         from cache import get_cache

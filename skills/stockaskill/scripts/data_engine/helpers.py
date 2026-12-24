@@ -23,7 +23,16 @@ def _has_fresh_snapshot(
     """Return True if a cached fundamentals snapshot is fresh enough."""
     if not snapshot:
         return False
-    date_str = str(snapshot.get("date", "")).strip()
+    code = str(snapshot.get("code", "")).strip()
+    market = str(snapshot.get("market", "")).strip()
+    if code and market:
+        try:
+            checked = _cache.kv_get_str(f"sync_checked:fundamentals:{market}:{code}")
+            if isinstance(checked, str) and checked:
+                return True
+        except Exception:
+            pass
+    date_str = str(snapshot.get("publish_date") or snapshot.get("date") or "").strip()
     try:
         snapshot_date = datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
@@ -303,9 +312,10 @@ def _detect_quality_flags(
     """
     if not rows:
         return rows
-    newest_first = len(rows) > 1 and str(rows[0].get("date", ""))[:10] > str(
-        rows[-1].get("date", "")
-    )[:10]
+    newest_first = (
+        len(rows) > 1
+        and str(rows[0].get("date", ""))[:10] > str(rows[-1].get("date", ""))[:10]
+    )
     for i, r in enumerate(rows):
         flags = []
         close = r.get("close", 0) or 0
@@ -331,9 +341,7 @@ def _detect_quality_flags(
             if market == "A":
                 gap_pct = float(cfg_get("data_quality.gap_threshold_pct_a", 3.0))
             else:
-                gap_pct = float(
-                    cfg_get("data_quality.gap_threshold_pct_cross", 5.0)
-                )
+                gap_pct = float(cfg_get("data_quality.gap_threshold_pct_cross", 5.0))
             threshold = gap_pct / 100.0
             if gap > threshold:
                 flags.append("gap_up")
@@ -485,21 +493,36 @@ def _seed_calendar_from_prices(market: str) -> int:
         return int(row[0] or 0) if row else 0
 
 
+def _effective_eod_date(market: str = "A") -> str:
+    """Return the upper-bound date whose daily bar can reasonably exist now.
+
+    On A-share weekdays before ``kline_eod_cutoff_hour`` (default 16:00),
+    today's daily bar is not yet finalized, so use yesterday as the upper bound.
+    """
+    now = datetime.now()
+    if market == "A" and now.weekday() < 5:
+        cutoff_hour = int(cfg_get("kline_eod_cutoff_hour", 16) or 16)
+        if now.hour < cutoff_hour:
+            return _date_str(now - timedelta(days=1))
+    return _date_str(now)
+
+
 def _latest_trading_day(
     market: str = "A",
     before_or_on: str | None = None,
     auto_sync: bool = True,
 ) -> str | None:
-    """Return the latest known open session for *market*.
+    """Return the latest known completed open session for *market*.
 
-    A-shares use the remote Sina calendar. Other markets use cached exchange
-    sessions seeded into the same calendar. No wall-clock date is ever used as
-    a freshness target.
+    A-shares use the remote Sina calendar capped at today's effective EOD
+    bound (never future scheduled dates). Other markets use cached exchange
+    sessions seeded into the same calendar.
 
     Args:
         market: Market identifier (A/HK/US/FUND).
-        before_or_on: Optional upper bound (YYYY-MM-DD).
-        auto_sync: Allow calendar heal/seed when no row is present.
+        before_or_on: Optional upper bound (YYYY-MM-DD). Defaults to the
+            effective EOD date so future scheduled sessions are never returned.
+        auto_sync: Allow calendar heal/seed when missing or stale.
 
     Returns:
         Latest known session date, or None when the market has no sessions.
@@ -507,11 +530,9 @@ def _latest_trading_day(
     from cache import get_cache
 
     cache = get_cache()
-    where = "market=? AND is_open=1"
-    params: tuple[Any, ...] = (market,)
-    if before_or_on:
-        where += " AND date <= ?"
-        params = (market, before_or_on)
+    bound = before_or_on or _effective_eod_date(market)
+    where = "market=? AND is_open=1 AND date <= ?"
+    params: tuple[Any, ...] = (market, bound)
 
     def _query(conn: Any) -> str | None:
         row = conn.execute(
@@ -519,19 +540,34 @@ def _latest_trading_day(
         ).fetchone()
         return str(row[0]) if row and row[0] else None
 
+    def _calendar_max(conn: Any) -> str | None:
+        row = conn.execute(
+            "SELECT MAX(date) FROM trade_calendar WHERE market=? AND is_open=1",
+            (market,),
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+
     try:
         with cache._conn() as conn:
             result = _query(conn)
-            if result:
-                return result
-            if auto_sync:
+            cal_max = _calendar_max(conn) if auto_sync else bound
+            needs_refresh = (not result) or (
+                market == "A" and cal_max is not None and cal_max < bound
+            )
+            if auto_sync and needs_refresh:
+                cooldown_key = f"calendar_sync_attempt:{market}"
+                cooldown = int(
+                    cfg_get("calendar_sync_cooldown_seconds", 21600) or 21600
+                )
                 if market == "A":
-                    sync_trade_calendar(market)
+                    if not cache.kv_get_str(cooldown_key):
+                        cache.kv_set_str(cooldown_key, bound, ttl=cooldown)
+                        sync_trade_calendar(market)
                 else:
                     _seed_calendar_from_prices(market)
-                result = _query(conn)
-                if result:
-                    return result
+                result = _query(conn) or result
+            if result:
+                return result
     except Exception as exc:
         logger.debug("No trading calendar for %s: %s", market, exc)
     return None
@@ -643,3 +679,84 @@ def sync_trade_calendar(market: str = "A") -> int:
     except Exception as e:
         logger.warning(f"Failed to sync trade calendar for market {market}: {e}")
     return 0
+
+
+def detect_qfq_rebase_needed(
+    cache: Any,
+    code: str,
+    market: str,
+    new_rows: Sequence[Dict[str, Any]],
+    threshold: Optional[float] = None,
+) -> Optional[str]:
+    """Detect whether incoming qfq bars drifted relative to cached history.
+
+    Compares overlapping historical dates strictly before today's calendar
+    date between *new_rows* and existing rows in ``daily_price``. When any
+    overlapping close price differs by more than *threshold* (default from
+    ``kline_rebase_diff_threshold``), returns the earliest cached date so
+    callers can re-fetch a single consistent adjusted series.
+
+    Args:
+        cache: CacheManager instance.
+        code: Canonical ticker code.
+        market: Market identifier.
+        new_rows: Incoming K-line rows from upstream.
+        threshold: Relative close-price difference threshold.
+
+    Returns:
+        Earliest cached ``YYYY-MM-DD`` date if a rebase is needed, else None.
+    """
+    if not bool(cfg_get("kline_rebase_enabled", True)) or not new_rows:
+        return None
+    effective_threshold = (
+        float(cfg_get("kline_rebase_diff_threshold", 0.005))
+        if threshold is None
+        else float(threshold)
+    )
+    if effective_threshold <= 0:
+        return None
+
+    today_cal = datetime.now().strftime("%Y-%m-%d")
+    overlap_candidates = [
+        r
+        for r in new_rows
+        if str(r.get("date", "")).strip()[:10]
+        and str(r.get("date", "")).strip()[:10] < today_cal
+    ]
+    if not overlap_candidates:
+        return None
+
+    dates = sorted(str(r["date"]).strip()[:10] for r in overlap_candidates)
+    try:
+        existing = cache.get_daily_price(
+            code,
+            start_date=dates[0],
+            end_date=dates[-1],
+            market=market,
+        )
+    except Exception:
+        return None
+    if not isinstance(existing, list) or not existing:
+        return None
+
+    cached_close = {
+        str(r.get("date", "")).strip()[:10]: float(r.get("close", 0) or 0)
+        for r in existing
+        if isinstance(r, dict) and r.get("date")
+    }
+    drifted = False
+    for row in overlap_candidates:
+        date_key = str(row.get("date", "")).strip()[:10]
+        new_close = float(row.get("close", 0) or 0)
+        old_close = cached_close.get(date_key, 0.0)
+        if old_close > 0 and new_close > 0:
+            if abs(new_close - old_close) / old_close > effective_threshold:
+                drifted = True
+                break
+    if not drifted:
+        return None
+
+    earliest = cache.get_earliest_date(code, market=market)
+    if isinstance(earliest, str) and earliest.strip():
+        return earliest.strip()[:10]
+    return None

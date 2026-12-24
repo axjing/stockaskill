@@ -113,6 +113,10 @@ uv run python skills/stockaskill/scripts/run.py cache engine
 
 # Inspect local dataset statistics (42.44M rows)
 uv run python skills/stockaskill/scripts/run.py cache stats
+
+# Run SQL invariant checks and inspect DuckDB schema/coverage
+uv run python skills/stockaskill/scripts/run.py cache validate --market A
+uv run python skills/stockaskill/scripts/run.py cache describe
 ```
 
 ---
@@ -196,7 +200,8 @@ uv run python skills/stockaskill/scripts/run.py sync repair --market A --codes 6
 uv run python skills/stockaskill/scripts/run.py thesis capture 600519 --market A \
   --notes "Low volatility blue chip; dividend yield > 3.5%; catalyst: steady earnings growth"
 
-# Daily portfolio risk monitoring & trailing stop alerts
+# Daily portfolio risk monitoring, incremental sync, and thesis invalidation check
+uv run python skills/stockaskill/scripts/run.py daily-check --market A
 uv run python skills/stockaskill/scripts/run.py risk-alert --market A
 
 # Trade exit postmortem and attribution
@@ -230,6 +235,9 @@ For LLM Tool Calling workflows, all subcommands support `--json`:
 # Agent Tool Calling Examples
 uv run python skills/stockaskill/scripts/run.py screen --market A --preset low_vol --top 5 --json
 uv run python skills/stockaskill/scripts/run.py diagnose 600519 --market A --level quick --json
+
+# Write large JSON payloads to disk and emit a compact summary envelope to stdout
+uv run python skills/stockaskill/scripts/run.py screen --market A --preset low_vol --top 100 --json --output reports/screen_a.json
 ```
 
 ---

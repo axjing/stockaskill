@@ -62,7 +62,7 @@ _DEFAULTS: Dict[str, Any] = {
         "buy_consensus_count": 4,
         "sell_consensus_count": 4,
     },
-    "final_decision": {"factor_weight": 0.25},
+    "final_decision": {"factor_weight": 0.0},
     "cache_ttl": {
         "realtime": 60,
         "daily_kline": 3600,
@@ -94,6 +94,8 @@ _DEFAULTS: Dict[str, Any] = {
         "financial_gap_light_periods": 1,
         "financial_gap_heavy_periods": 2,
         "max_daily_ret_pct": 11.0,
+        "max_daily_ret_pct_gem": 21.0,
+        "max_daily_ret_pct_bj": 31.0,
         "repair_padding_days": 3,
         "repair_segment_days": 10,
         "repair_batch_codes": 10,
@@ -158,7 +160,14 @@ _DEFAULTS: Dict[str, Any] = {
         "HK": "1995-01-01",
         "US": "1990-01-01",
     },
-    "kline_incremental_padding_days": 30,
+    "kline_incremental_padding_days": 3,
+    "kline_rebase_enabled": True,
+    "kline_rebase_diff_threshold": 0.005,
+    "kline_eod_cutoff_hour": 16,
+    "sync_no_new_data_cooldown_seconds": 21600,
+    "calendar_sync_cooldown_seconds": 21600,
+    "baostock_query_timeout": 30,
+    "baostock_request_interval": 0.1,
     "market_index_default_code": "000001",
     "market_index_default_days": 250,
     "kline_years": 3,
@@ -434,14 +443,15 @@ def load_config() -> Dict[str, Any]:
 
 
 def strategy_weights() -> Dict[str, float]:
-    """Return the default strategy weight mapping for signal aggregation."""
+    """Return the normalized strategy weight mapping (sum=1.0) for aggregation."""
     return {
-        "multi_factor": 0.30,
-        "deep_value": 0.25,
-        "garp": 0.20,
-        "ma_trend": 0.15,
-        "contrarian": 0.10,
-        "alpha_momentum": 0.15,
+        "multi_factor": 0.22,
+        "deep_value": 0.18,
+        "garp": 0.15,
+        "ma_trend": 0.12,
+        "contrarian": 0.08,
+        "alpha_momentum": 0.12,
+        "momentum_enhanced": 0.13,
     }
 
 

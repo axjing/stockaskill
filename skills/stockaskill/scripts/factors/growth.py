@@ -23,35 +23,44 @@ class GrowthFactor(Factor):
         kline: List[Dict[str, Any]],
         market: str = "A",
     ) -> float:
-        rev_growth = self._safe(fundamentals.get("revenue_growth", 0))
-        profit_growth = self._safe(fundamentals.get("profit_growth", 0))
+        rev_growth = self._safe_opt(fundamentals.get("revenue_growth"))
+        profit_growth = self._safe_opt(fundamentals.get("profit_growth"))
 
-        scores = []
         rev_min, rev_max = self._range("revenue", market)
         prof_min, prof_max = self._range("profit", market)
         accel_min, accel_max = self._range("accel", market)
 
+        weighted = 0.0
+        weight_sum = 0.0
+
         # Revenue growth (40%)
-        rev_span = rev_max - rev_min
-        rev_score = (
-            max(0, min(1, (rev_growth - rev_min) / rev_span)) if rev_span > 0 else 0.5
-        )
-        scores.append(rev_score * 0.40)
+        if rev_growth is not None:
+            rev_span = rev_max - rev_min
+            rev_score = (
+                max(0.0, min(1.0, (rev_growth - rev_min) / rev_span))
+                if rev_span > 0
+                else 0.5
+            )
+            weighted += rev_score * 0.40
+            weight_sum += 0.40
 
         # Profit growth (40%)
-        prof_span = prof_max - prof_min
-        profit_score = (
-            max(0, min(1, (profit_growth - prof_min) / prof_span))
-            if prof_span > 0
-            else 0.5
-        )
-        scores.append(profit_score * 0.40)
+        if profit_growth is not None:
+            prof_span = prof_max - prof_min
+            profit_score = (
+                max(0.0, min(1.0, (profit_growth - prof_min) / prof_span))
+                if prof_span > 0
+                else 0.5
+            )
+            weighted += profit_score * 0.40
+            weight_sum += 0.40
 
         # Growth acceleration from K-line trend (20%)
         accel = self._growth_acceleration(kline, accel_min, accel_max)
-        scores.append(accel * 0.20)
+        weighted += accel * 0.20
+        weight_sum += 0.20
 
-        return min(1, max(0, sum(scores)))
+        return min(1.0, max(0.0, weighted / weight_sum))
 
     @staticmethod
     def _growth_acceleration(

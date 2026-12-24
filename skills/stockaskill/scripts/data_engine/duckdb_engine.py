@@ -20,10 +20,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 import duckdb
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
 _NULL_TIME = "1970-01-01 00:00:00"
+_BULK_UPSERT_THRESHOLD = 10
 
 # Table name -> ordered columns used by the schema. Kept close to the SQLite
 # schema so the DuckDB cache manager is a drop-in replacement for CacheManager.
@@ -54,14 +56,14 @@ _SCHEMA: Dict[str, str] = {
     "factor_snapshot": """
         CREATE TABLE IF NOT EXISTS factor_snapshot (
             market VARCHAR NOT NULL, code VARCHAR NOT NULL, date VARCHAR NOT NULL,
-            market_cap DOUBLE DEFAULT 0, pe_ttm DOUBLE DEFAULT 0,
-            pe_static DOUBLE DEFAULT 0, pb DOUBLE DEFAULT 0, ps_ttm DOUBLE DEFAULT 0,
-            pcf_ttm DOUBLE DEFAULT 0, dividend_yield DOUBLE DEFAULT 0,
-            roe DOUBLE DEFAULT 0, roa DOUBLE DEFAULT 0,
-            gross_margin DOUBLE DEFAULT 0, net_margin DOUBLE DEFAULT 0,
-            revenue_growth DOUBLE DEFAULT 0, profit_growth DOUBLE DEFAULT 0,
-            debt_ratio DOUBLE DEFAULT 0, current_ratio DOUBLE DEFAULT 0,
-            eps DOUBLE DEFAULT 0, bvps DOUBLE DEFAULT 0,
+            market_cap DOUBLE, pe_ttm DOUBLE,
+            pe_static DOUBLE, pb DOUBLE, ps_ttm DOUBLE,
+            pcf_ttm DOUBLE, dividend_yield DOUBLE,
+            roe DOUBLE, roa DOUBLE,
+            gross_margin DOUBLE, net_margin DOUBLE,
+            revenue_growth DOUBLE, profit_growth DOUBLE,
+            debt_ratio DOUBLE, current_ratio DOUBLE,
+            eps DOUBLE, bvps DOUBLE,
             publish_date VARCHAR DEFAULT '',
             PRIMARY KEY (market, code, date)
         )
@@ -71,14 +73,14 @@ _SCHEMA: Dict[str, str] = {
         CREATE TABLE IF NOT EXISTS financial_report (
             market VARCHAR NOT NULL, code VARCHAR NOT NULL,
             report_date VARCHAR NOT NULL, publish_date VARCHAR DEFAULT '',
-            market_cap DOUBLE DEFAULT 0, pe_ttm DOUBLE DEFAULT 0,
-            pe_static DOUBLE DEFAULT 0, pb DOUBLE DEFAULT 0, ps_ttm DOUBLE DEFAULT 0,
-            pcf_ttm DOUBLE DEFAULT 0, dividend_yield DOUBLE DEFAULT 0,
-            roe DOUBLE DEFAULT 0, roa DOUBLE DEFAULT 0,
-            gross_margin DOUBLE DEFAULT 0, net_margin DOUBLE DEFAULT 0,
-            revenue_growth DOUBLE DEFAULT 0, profit_growth DOUBLE DEFAULT 0,
-            debt_ratio DOUBLE DEFAULT 0, current_ratio DOUBLE DEFAULT 0,
-            eps DOUBLE DEFAULT 0, bvps DOUBLE DEFAULT 0,
+            market_cap DOUBLE, pe_ttm DOUBLE,
+            pe_static DOUBLE, pb DOUBLE, ps_ttm DOUBLE,
+            pcf_ttm DOUBLE, dividend_yield DOUBLE,
+            roe DOUBLE, roa DOUBLE,
+            gross_margin DOUBLE, net_margin DOUBLE,
+            revenue_growth DOUBLE, profit_growth DOUBLE,
+            debt_ratio DOUBLE, current_ratio DOUBLE,
+            eps DOUBLE, bvps DOUBLE,
             PRIMARY KEY (code, market, report_date)
         )
     """,
@@ -89,12 +91,12 @@ _SCHEMA: Dict[str, str] = {
             industry VARCHAR DEFAULT '', sector VARCHAR DEFAULT '',
             name VARCHAR DEFAULT '', is_active INTEGER DEFAULT 1,
             list_date VARCHAR DEFAULT '',
-            pe_ttm DOUBLE DEFAULT 0, pb DOUBLE DEFAULT 0,
-            roe DOUBLE DEFAULT 0, gross_margin DOUBLE DEFAULT 0,
-            profit_growth DOUBLE DEFAULT 0, revenue_growth DOUBLE DEFAULT 0,
+            pe_ttm DOUBLE, pb DOUBLE,
+            roe DOUBLE, gross_margin DOUBLE,
+            profit_growth DOUBLE, revenue_growth DOUBLE,
             ret_6m DOUBLE DEFAULT 0, ma_alignment DOUBLE DEFAULT 0,
             vol_12m DOUBLE DEFAULT 0, max_drop_12m DOUBLE DEFAULT 0,
-            log_mcap DOUBLE DEFAULT 0, market_cap DOUBLE DEFAULT 0,
+            log_mcap DOUBLE DEFAULT 0, market_cap DOUBLE,
             pe_pct DOUBLE DEFAULT 0, pb_pct DOUBLE DEFAULT 0,
             roe_pct DOUBLE DEFAULT 0, gross_margin_pct DOUBLE DEFAULT 0,
             growth_pct DOUBLE DEFAULT 0, momentum_pct DOUBLE DEFAULT 0,
@@ -394,6 +396,35 @@ class DuckDBEngine:
             )
         with self._write_lock:
             conn = self._conn()
+            if len(rows) > _BULK_UPSERT_THRESHOLD:
+                deduped: Dict[tuple[Any, ...], Dict[str, Any]] = {}
+                for row in rows:
+                    key = tuple(row.get(k) for k in id_columns)
+                    deduped[key] = row
+                batch_rows = [
+                    {c: row.get(c) for c in cols} for row in deduped.values()
+                ]
+                df = pd.DataFrame(batch_rows, columns=cols)
+                tmp_name = "_tmp_upsert_batch"
+                conn.register(tmp_name, df)
+                try:
+                    if update_cols:
+                        set_sql = ", ".join(f"{c}=excluded.{c}" for c in update_cols)
+                        bulk_sql = (
+                            f"INSERT INTO {table} ({col_sql}) "
+                            f"SELECT {col_sql} FROM {tmp_name} "
+                            f"ON CONFLICT ({conflict_sql}) DO UPDATE SET {set_sql}"
+                        )
+                    else:
+                        bulk_sql = (
+                            f"INSERT INTO {table} ({col_sql}) "
+                            f"SELECT {col_sql} FROM {tmp_name} "
+                            f"ON CONFLICT ({conflict_sql}) DO NOTHING"
+                        )
+                    conn.execute(bulk_sql)
+                finally:
+                    conn.unregister(tmp_name)
+                return
             for row in rows:
                 values = [row.get(c) for c in cols]
                 conn.execute(sql, values)

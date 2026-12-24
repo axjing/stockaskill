@@ -12,11 +12,12 @@ bounded scope.
 
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
-from cache import get_cache
+from cache import CacheManager, get_cache
+from config import get as cfg_get
 from factors.composite import CompositeAnalyzer
 from factors.momentum import MomentumFactor
 from utils import _board, is_new, is_st, normalize_code_for_market
@@ -83,7 +84,7 @@ def _vol_metrics(closes: List[float]) -> Dict[str, float]:
 
 
 def _pct_ranks(
-    values: Dict[str, float],
+    values: Dict[str, Optional[float]],
     higher_is_better: bool = True,
 ) -> Dict[str, float]:
     """Return cross-sectional percentile ranks (0-1) for a metric vector."""
@@ -109,8 +110,8 @@ def _pct_ranks(
 def _first_metric(
     fundamentals: Dict[str, Any],
     names: Sequence[str],
-) -> float:
-    """Return the first non-zero float metric from a fundamentals dict."""
+) -> Optional[float]:
+    """Return the first non-zero float metric from a fundamentals dict, or None."""
     for name in names:
         value = fundamentals.get(name)
         if value is None:
@@ -121,7 +122,7 @@ def _first_metric(
             continue
         if val == val and val != 0:
             return val
-    return 0.0
+    return None
 
 
 def _log_mcap(market_cap: float) -> float:
@@ -137,19 +138,27 @@ def _resolve_scope(
     limit: int,
 ) -> tuple[List[str], Dict[str, Dict[str, Any]]]:
     """Resolve the bounded code scope and the pool metadata lookup."""
-    pool = get_stock_pool(market)
-    pool_by_code = {
-        str(stock.get("code", "")).strip(): stock
-        for stock in pool
-        if str(stock.get("code", "")).strip()
-    }
     if codes is not None:
         selected = [
             normalize_code_for_market(str(code).strip(), market)
             for code in codes
             if str(code).strip()
         ]
+        if not selected:
+            return [], {}
+        pool = get_cache().get_stock_pool(market)
+        pool_by_code = {
+            str(stock.get("code", "")).strip(): stock
+            for stock in pool
+            if str(stock.get("code", "")).strip()
+        }
         return selected, pool_by_code
+    pool = get_stock_pool(market)
+    pool_by_code = {
+        str(stock.get("code", "")).strip(): stock
+        for stock in pool
+        if str(stock.get("code", "")).strip()
+    }
     scope = pool[:limit] if limit else pool
     return (
         [
@@ -182,11 +191,40 @@ def build_factor_daily_snapshot(
     """
     cache = get_cache()
     trade_date = (
-        as_of_date
-        or _latest_trading_day(market)
-        or datetime.now().strftime("%Y-%m-%d")
+        as_of_date or _latest_trading_day(market) or datetime.now().strftime("%Y-%m-%d")
     )
     selected, pool_by_code = _resolve_scope(market, codes, limit)
+
+    # Bulk preload from DuckDB when callers haven't monkeypatched per-code hooks.
+    use_bulk = (
+        len(selected) > 10
+        and hasattr(cache, "get_daily_price_bulk")
+        and hasattr(cache, "get_factor_snapshot_as_of_bulk")
+        and getattr(get_kline, "__module__", "") == "data_engine.kline"
+        and getattr(type(cache), "get_factor_snapshot_as_of", None)
+        is CacheManager.get_factor_snapshot_as_of
+    )
+    bulk_klines: Dict[str, List[Dict[str, Any]]] = {}
+    bulk_funds: Dict[str, Dict[str, Any]] = {}
+    if use_bulk:
+        factor = float(cfg_get("trading_day_window_factor", 1.5))
+        padding = int(cfg_get("trading_day_window_padding", 15))
+        span_days = int(_DEFAULT_LOOKBACK_DAYS * factor) + padding
+        start_bound = (
+            datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=span_days)
+        ).strftime("%Y-%m-%d")
+        scope_codes = selected if codes is not None or limit else None
+        bulk_klines = cache.get_daily_price_bulk(
+            market=market,
+            start_date=start_bound,
+            end_date=trade_date,
+            codes=scope_codes,
+        )
+        bulk_funds = cache.get_factor_snapshot_as_of_bulk(
+            market=market,
+            as_of_date=trade_date,
+            codes=scope_codes,
+        )
 
     scored: List[Dict[str, Any]] = []
     raw_metrics: Dict[str, Dict[str, Any]] = {}
@@ -200,16 +238,20 @@ def build_factor_daily_snapshot(
             skipped_bj += 1
             continue
 
-        fundamentals = (
-            cache.get_factor_snapshot_as_of(code, market, trade_date) or {}
-        )
-        kline = [
-            row
-            for row in get_kline(
-                code, market, days=_DEFAULT_LOOKBACK_DAYS, cached_only=True
+        if use_bulk:
+            fundamentals = bulk_funds.get(code) or {}
+            kline = bulk_klines.get(code, [])
+        else:
+            fundamentals = (
+                cache.get_factor_snapshot_as_of(code, market, trade_date) or {}
             )
-            if str(row.get("date", ""))[:10] <= trade_date
-        ]
+            kline = [
+                row
+                for row in get_kline(
+                    code, market, days=_DEFAULT_LOOKBACK_DAYS, cached_only=True
+                )
+                if str(row.get("date", ""))[:10] <= trade_date
+            ]
         has_fundamentals = bool(fundamentals)
         has_history = len(kline) >= _MIN_HISTORY_ROWS
         if not has_fundamentals and not has_history:
@@ -296,7 +338,11 @@ def build_factor_daily_snapshot(
         ),
         "growth_pct": _pct_ranks(
             {
-                code: (raw["profit_growth"] or raw["revenue_growth"])
+                code: (
+                    raw["profit_growth"]
+                    if raw["profit_growth"] is not None
+                    else raw["revenue_growth"]
+                )
                 for code, raw in raw_metrics.items()
             }
         ),

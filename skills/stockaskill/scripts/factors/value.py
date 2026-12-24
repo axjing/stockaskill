@@ -22,31 +22,43 @@ class ValueFactor(Factor):
         kline: List[Dict[str, Any]],
         market: str = "A",
     ) -> float:
-        pe = self._safe(fundamentals.get("pe_ttm", 0))
-        pb = self._safe(fundamentals.get("pb", 0))
-        dy = self._safe(fundamentals.get("dividend_yield", 0))
+        pe = self._safe_opt(fundamentals.get("pe_ttm"))
+        pb = self._safe_opt(fundamentals.get("pb"))
+        dy = self._safe_opt(fundamentals.get("dividend_yield"))
 
-        scores = []
         pe_min, pe_max = self._range("pe", market)
         pb_min, pb_max = self._range("pb", market)
         _, dy_max = self._range("dy", market)
 
+        weighted = 0.0
+        weight_sum = 0.0
+
         # PE score: lower is better (invert percentile)
-        if pe > 0 and pe_max > pe_min:
-            pe_score = max(0, min(1, 1 - (pe - pe_min) / (pe_max - pe_min)))
-            scores.append(pe_score * 0.45)
-        else:
-            scores.append(0)
+        if pe is not None:
+            pe_score = (
+                max(0.0, min(1.0, 1.0 - (pe - pe_min) / (pe_max - pe_min)))
+                if pe > 0 and pe_max > pe_min
+                else 0.0
+            )
+            weighted += pe_score * 0.45
+            weight_sum += 0.45
 
         # PB score: lower is better
-        if pb > 0 and pb_max > pb_min:
-            pb_score = max(0, min(1, 1 - (pb - pb_min) / (pb_max - pb_min)))
-            scores.append(pb_score * 0.35)
-        else:
-            scores.append(0)
+        if pb is not None:
+            pb_score = (
+                max(0.0, min(1.0, 1.0 - (pb - pb_min) / (pb_max - pb_min)))
+                if pb > 0 and pb_max > pb_min
+                else 0.0
+            )
+            weighted += pb_score * 0.35
+            weight_sum += 0.35
 
         # Dividend yield score: higher is better
-        dy_score = min(1, dy / dy_max) if dy_max > 0 else 0
-        scores.append(dy_score * 0.20)
+        if dy is not None:
+            dy_score = max(0.0, min(1.0, dy / dy_max)) if dy_max > 0 else 0.0
+            weighted += dy_score * 0.20
+            weight_sum += 0.20
 
-        return min(1, max(0, sum(scores)))
+        if weight_sum <= 0:
+            return 0.5
+        return min(1.0, max(0.0, weighted / weight_sum))

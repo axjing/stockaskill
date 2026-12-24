@@ -82,17 +82,18 @@ class CacheManager:
     def _trading_day_cutoff(self, days: int, market: str = "A") -> str:
         """Return a cutoff date that represents *days* trading sessions.
 
-        Uses the cached exchange calendar when available; otherwise widens the
-        calendar window with a configured factor and padding so a trading-day
-        target is never compared directly to a calendar-day window.
+        Uses the cached exchange calendar (capped at today so future scheduled
+        sessions are excluded); otherwise widens the calendar window with a
+        configured factor and padding.
         """
+        today = datetime.now().strftime("%Y-%m-%d")
         try:
             rows = self.engine.fetchall(
                 "SELECT date FROM ("
                 "SELECT date, ROW_NUMBER() OVER (ORDER BY date DESC) AS rn "
-                "FROM trade_calendar WHERE market=? AND is_open=1"
+                "FROM trade_calendar WHERE market=? AND is_open=1 AND date<=?"
                 ") WHERE rn=?",
-                (market, days),
+                (market, today, days),
             )
             if rows and rows[0].get("date"):
                 return str(rows[0]["date"])
@@ -104,13 +105,56 @@ class CacheManager:
         return (datetime.now() - timedelta(days=span)).strftime("%Y-%m-%d")
 
     def upsert_stock_pool(self, rows: List[Dict[str, Any]]) -> None:
-        """Bulk upsert stock pool entries (v2 table only)."""
+        """Bulk upsert stock pool entries while preserving non-empty metadata."""
+        if not rows:
+            return
+        rows = [r for r in rows if str(r.get("code", "")).strip()]
+        if not rows:
+            return
+        markets = {str(row.get("market", "")) for row in rows if row.get("market")}
+        existing_meta: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for mkt in markets:
+            try:
+                existing_rows = self.engine.fetchall(
+                    "SELECT market, code, sector, industry, list_date, "
+                    "total_market_cap, metadata_source, metadata_status, "
+                    "metadata_completeness FROM stock_pool WHERE market=?",
+                    (mkt,),
+                )
+                for er in existing_rows:
+                    existing_meta[(str(er["market"]), str(er["code"]))] = er
+            except Exception:
+                pass
         normalized_rows = []
         for row in rows:
             normalized = dict(row)
+            key = (str(normalized.get("market", "")), str(normalized.get("code", "")))
+            prev = existing_meta.get(key)
+            if prev:
+                for field in (
+                    "sector",
+                    "industry",
+                    "list_date",
+                    "metadata_source",
+                    "metadata_status",
+                ):
+                    if not str(normalized.get(field, "") or "").strip():
+                        prev_val = str(prev.get(field, "") or "").strip()
+                        if prev_val:
+                            normalized[field] = prev_val
+                if float(normalized.get("total_market_cap", 0) or 0) <= 0:
+                    prev_cap = float(prev.get("total_market_cap", 0) or 0)
+                    if prev_cap > 0:
+                        normalized["total_market_cap"] = prev_cap
+                if float(normalized.get("metadata_completeness", 0) or 0) <= 0:
+                    prev_comp = float(prev.get("metadata_completeness", 0) or 0)
+                    if prev_comp > 0:
+                        normalized["metadata_completeness"] = prev_comp
             normalized.setdefault("metadata_source", "")
             normalized.setdefault("metadata_status", "")
             normalized.setdefault("metadata_completeness", 0.0)
+            if normalized.get("is_active") is None:
+                normalized["is_active"] = 1
             normalized_rows.append(normalized)
         self.engine.upsert(
             "stock_pool",
@@ -213,6 +257,35 @@ class CacheManager:
         query += " ORDER BY date DESC"
         return self.engine.fetchall(query, tuple(params))
 
+    def get_daily_price_bulk(
+        self,
+        market: str,
+        start_date: str = "",
+        end_date: str = "",
+        codes: Optional[List[str]] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Fetch daily_price rows grouped by code in a single DuckDB query."""
+        params: List[Any] = [market]
+        query = "SELECT * FROM daily_price WHERE market=?"
+        if start_date:
+            query += " AND date>=?"
+            params.append(start_date)
+        if end_date:
+            query += " AND date<=?"
+            params.append(end_date)
+        if codes:
+            placeholders = ",".join("?" for _ in codes)
+            query += f" AND code IN ({placeholders})"
+            params.extend(codes)
+        query += " ORDER BY code, date DESC"
+        rows = self.engine.fetchall(query, tuple(params))
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            code = str(row.get("code", "")).strip()
+            if code:
+                grouped.setdefault(code, []).append(row)
+        return grouped
+
     def get_date_ranges(self, codes: List[str], market: str = "A") -> Dict[str, tuple]:
         """Get (earliest_date, latest_date) for many codes in one query."""
         if not codes:
@@ -254,20 +327,13 @@ class CacheManager:
         self, market: str = "A", before_or_on: Optional[str] = None
     ) -> Optional[str]:
         """Get the latest open trading day from the cached trade calendar."""
-        if before_or_on:
-            return cast(
-                Optional[str],
-                self.engine.fetchval(
-                    "SELECT MAX(date) FROM trade_calendar "
-                    "WHERE market=? AND is_open=1 AND date <= ?",
-                    (market, before_or_on),
-                ),
-            )
+        bound = before_or_on or datetime.now().strftime("%Y-%m-%d")
         return cast(
             Optional[str],
             self.engine.fetchval(
-                "SELECT MAX(date) FROM trade_calendar WHERE market=? AND is_open=1",
-                (market,),
+                "SELECT MAX(date) FROM trade_calendar "
+                "WHERE market=? AND is_open=1 AND date <= ?",
+                (market, bound),
             ),
         )
 
@@ -379,15 +445,71 @@ class CacheManager:
 
         Availability is the publish date when known, falling back to the
         report date for legacy rows that predate the ``publish_date`` column.
+        Falls back to ``financial_report`` when ``factor_snapshot`` has no
+        eligible row.
         """
         rows = self.engine.fetchall(
             "SELECT * FROM factor_snapshot "
             "WHERE market=? AND code=? "
             "AND COALESCE(NULLIF(publish_date, ''), date)<=? "
-            "ORDER BY COALESCE(NULLIF(publish_date, ''), date) DESC LIMIT 1",
+            "ORDER BY COALESCE(NULLIF(publish_date, ''), date) DESC, date DESC "
+            "LIMIT 1",
             (market, code, as_of_date),
         )
-        return rows[0] if rows else None
+        if rows:
+            return rows[0]
+        report_rows = self.engine.fetchall(
+            "SELECT *, report_date AS date FROM financial_report "
+            "WHERE market=? AND code=? "
+            "AND COALESCE(NULLIF(publish_date, ''), report_date)<=? "
+            "ORDER BY COALESCE(NULLIF(publish_date, ''), report_date) DESC, "
+            "report_date DESC LIMIT 1",
+            (market, code, as_of_date),
+        )
+        return report_rows[0] if report_rows else None
+
+    def get_factor_snapshot_as_of_bulk(
+        self,
+        market: str,
+        as_of_date: str,
+        codes: Optional[List[str]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Fetch latest eligible factor_snapshot per code in one query."""
+        params: List[Any] = [market, as_of_date]
+        code_filter = ""
+        if codes:
+            placeholders = ",".join("?" for _ in codes)
+            code_filter = f" AND code IN ({placeholders})"
+            params.extend(codes)
+        rows = self.engine.fetchall(
+            "SELECT * FROM factor_snapshot "
+            "WHERE market=? "
+            f"AND COALESCE(NULLIF(publish_date, ''), date)<=?{code_filter} "
+            "QUALIFY ROW_NUMBER() OVER ("
+            "PARTITION BY code "
+            "ORDER BY COALESCE(NULLIF(publish_date, ''), date) DESC, date DESC"
+            ") = 1",
+            tuple(params),
+        )
+        result: Dict[str, Dict[str, Any]] = {
+            str(r["code"]): r for r in rows if r.get("code")
+        }
+        report_rows = self.engine.fetchall(
+            "SELECT *, report_date AS date FROM financial_report "
+            "WHERE market=? "
+            f"AND COALESCE(NULLIF(publish_date, ''), report_date)<=?{code_filter} "
+            "QUALIFY ROW_NUMBER() OVER ("
+            "PARTITION BY code "
+            "ORDER BY COALESCE(NULLIF(publish_date, ''), report_date) DESC, "
+            "report_date DESC"
+            ") = 1",
+            tuple(params),
+        )
+        for r in report_rows:
+            c = str(r.get("code", "")).strip()
+            if c and c not in result:
+                result[c] = r
+        return result
 
     def get_latest_factor_snapshot(
         self,
@@ -398,7 +520,8 @@ class CacheManager:
         rows = self.engine.fetchall(
             "SELECT * FROM factor_snapshot "
             "WHERE market=? AND code=? "
-            "ORDER BY COALESCE(NULLIF(publish_date, ''), date) DESC LIMIT 1",
+            "ORDER BY COALESCE(NULLIF(publish_date, ''), date) DESC, date DESC "
+            "LIMIT 1",
             (market, code),
         )
         return rows[0] if rows else None
@@ -965,8 +1088,7 @@ class CacheManager:
     def get_industry(self, code: str, market: str = "A") -> Tuple[str, str]:
         """Get (sector, industry) for a stock in a market."""
         rows = self.engine.fetchall(
-            "SELECT sector, industry FROM stock_industry "
-            "WHERE code=? AND market=?",
+            "SELECT sector, industry FROM stock_industry WHERE code=? AND market=?",
             (code, market),
         )
         if rows:
@@ -1247,6 +1369,20 @@ class CacheManager:
             self.engine.fetchval("SELECT COUNT(*) FROM kv_store", default=0) or 0
         )
         removed["kv_store"] = before_kv - after_kv
+
+        # Remove invalid stock_pool rows lacking a ticker code
+        before_pool = int(
+            self.engine.fetchval(
+                "SELECT COUNT(*) FROM stock_pool WHERE COALESCE(code, '') = ''",
+                default=0,
+            )
+            or 0
+        )
+        if before_pool > 0:
+            self.engine.execute(
+                "DELETE FROM stock_pool WHERE COALESCE(code, '') = ''"
+            )
+        removed["stock_pool_invalid"] = before_pool
 
         # Reclaim storage after heavy deletes (autocommit per statement).
         self.engine.vacuum()

@@ -7,34 +7,128 @@ from cache import get_cache
 from config import get as cfg_get
 from data_engine import is_api_limit_exhausted
 
-from commands._common import _cmd_output, _save_report
+from commands._common import _cmd_output, _safe_market_regime, _save_report
 
 
 def cmd_scheduler(args: argparse.Namespace) -> None:
-    """Run scheduled analysis."""
-    watchlist = cfg_get("watchlist", [])
-    if not watchlist:
-        print("No watchlist configured")
-        return
+    """Run daily investor routine: sync scope + market regime + alerts + watchlist."""
+    watchlist = [str(c) for c in (cfg_get("watchlist", []) or []) if str(c).strip()]
+    market = getattr(args, "market", "A") or "A"
+    skip_sync = bool(getattr(args, "skip_sync", False))
+    run_now = bool(
+        getattr(args, "run_now", False)
+        or getattr(args, "command", "") == "daily-check"
+    )
+    output_dir, fmt = _cmd_output(args)
+    is_json = bool(
+        getattr(args, "json", False) or getattr(args, "format", "") == "json"
+    )
 
-    if args.run_now:
-        print(f"Running scheduled analysis for {len(watchlist)} stocks...")
-        for code in watchlist:
-            if is_api_limit_exhausted():
-                print(
-                    "  [INFO] API limit reached, skipping remaining stocks.",
-                    flush=True,
-                )
-                break
-            print(f"\n--- {code} ---")
-            from commands.analyze import cmd_analyze
-
-            fake_args = argparse.Namespace(code=code, market="A", output_dir="reports")
-            cmd_analyze(fake_args)
-    else:
-        print("Scheduler mode: use --run-now for immediate execution")
+    if not run_now:
+        print("Scheduler mode: use --run-now or `daily-check` for immediate execution")
         print("In production, integrate with cron/systemd Task Scheduler")
         print(f"Watching: {', '.join(watchlist)}")
+        return
+
+    from data_readiness import ensure_symbols_ready
+    from market_regime import summarize_market_regime
+    from thesis_memory import check_active_theses
+    from tracker import check_trackings, list_trackings
+
+    active_trackings = [
+        t for t in list_trackings("active") if t.get("market", "A") == market
+    ]
+    tracked_codes = [str(t.get("code", "")).strip() for t in active_trackings]
+    scope_codes = list(dict.fromkeys([c for c in watchlist + tracked_codes if c]))
+
+    if scope_codes and not skip_sync and not is_api_limit_exhausted():
+        if not is_json:
+            print(
+                f"[1/4] Incrementally syncing {len(scope_codes)} symbols ({market})..."
+            )
+        ensure_symbols_ready(
+            scope_codes,
+            market=market,
+            history_days=250,
+            need_fundamentals=False,
+        )
+    elif not is_json and is_api_limit_exhausted():
+        print("[1/4] API limit reached, continuing offline from cache...", flush=True)
+
+    regime = _safe_market_regime(
+        market, cached_only=skip_sync or is_api_limit_exhausted()
+    )
+    if not is_json:
+        print(f"[2/4] Market Regime: {summarize_market_regime(regime)}")
+
+    tracking_alerts = check_trackings(market=market, days=5)
+    thesis_alerts = check_active_theses(market=market)
+    if not is_json:
+        triggered_track = [a for a in tracking_alerts if a.get("alert")]
+        print(
+            f"[3/4] Position Risk Checks: {len(tracking_alerts)} active, "
+            f"{len(triggered_track)} alerts"
+        )
+        for alert in triggered_track:
+            print(
+                f"  ! {alert['code']}: {alert['alert']} "
+                f"(price={alert.get('last_price')}, pnl={alert.get('pnl_pct')}%)"
+            )
+        flagged_theses = [
+            t
+            for t in thesis_alerts
+            if t.get("status") in ("CAUTION", "INVALIDATED")
+        ]
+        print(
+            f"      Thesis Checks: {len(thesis_alerts)} active, "
+            f"{len(flagged_theses)} flagged"
+        )
+        for item in flagged_theses:
+            print(
+                f"  ! {item.get('code')} [{item.get('status')}]: "
+                f"{', '.join(item.get('triggered_conditions', []) or [])}"
+            )
+
+    watchlist_summary = []
+    if watchlist:
+        from advisor.diagnosis import StockDiagnosis
+
+        if not is_json:
+            print(f"[4/4] Watchlist Snapshot ({len(watchlist)} symbols):")
+        for code in watchlist:
+            report = StockDiagnosis(code, market).full_report(cached_only=True)
+            dec = report.get("final_decision", {}) or {}
+            tech = report.get("technical", {}) or {}
+            conf_level = (report.get("confidence", {}) or {}).get("level", "medium")
+            entry = {
+                "code": code,
+                "signal": dec.get("signal", "HOLD"),
+                "score": dec.get("adjusted_score", 50.0),
+                "price": tech.get("current_price", 0.0),
+                "confidence": conf_level,
+            }
+            watchlist_summary.append(entry)
+            if not is_json:
+                print(
+                    f"  - {code}: {entry['signal']} (score={entry['score']}, "
+                    f"price={entry['price']}, conf={entry['confidence']})"
+                )
+
+    payload = {
+        "market": market,
+        "scope_codes": scope_codes,
+        "regime": regime,
+        "tracking_alerts": tracking_alerts,
+        "thesis_alerts": thesis_alerts,
+        "watchlist": watchlist_summary,
+    }
+    _save_report(
+        f"daily_check_{market}",
+        fmt,
+        output_dir,
+        data=payload,
+        metadata={"command": "daily-check", "market": market},
+    )
 
 
 def cmd_cache(args: argparse.Namespace) -> None:
@@ -100,6 +194,51 @@ def cmd_cache(args: argparse.Namespace) -> None:
         print(f"Migrated {total} rows:")
         for tbl, cnt in sorted(results.items()):
             print(f"  {tbl}: {cnt}")
+    elif action == "validate":
+        from data_engine.sql_checks import run_sql_checks
+
+        market_filter = getattr(args, "market", "") or ""
+        strict = bool(getattr(args, "strict", False))
+        report = run_sql_checks(cache.engine, market=market_filter)
+        status_word = "OK" if report["ok"] else "FAILED"
+        print(
+            f"Cache SQL validation [{status_word}] (market={report['market']}, "
+            f"checks={report['checks_run']}, errors={report['error_count']}, "
+            f"warnings={report['warn_count']})"
+        )
+        for issue in report["issues"]:
+            print(
+                f"  [{issue['severity'].upper()}] {issue['check']}: "
+                f"{issue['detail']} (count={issue['count']})"
+            )
+        _save_report(
+            "cache_validate",
+            fmt,
+            output_dir,
+            data=report,
+            metadata={"command": "cache", "action": "validate"},
+        )
+        if strict and not report["ok"]:
+            raise SystemExit(1)
+    elif action == "describe":
+        from data_engine.sql_checks import describe_database
+
+        desc = describe_database(cache.engine)
+        print(
+            f"DuckDB schema ({desc['table_count']} tables): {desc['db_path']}"
+        )
+        for tname, info in desc["tables"].items():
+            print(
+                f"  {tname}: {info['row_count']} rows, "
+                f"{len(info['columns'])} cols"
+            )
+        _save_report(
+            "cache_describe",
+            fmt,
+            output_dir,
+            data=desc,
+            metadata={"command": "cache", "action": "describe"},
+        )
     else:
         print(f"Unknown cache action: {action}")
 

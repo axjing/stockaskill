@@ -101,8 +101,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     is_json = _is_json_mode(args)
+    output_path = str(getattr(args, "output", "") or "").strip()
     try:
-        with json_stdout_guard(is_json):
+        with json_stdout_guard(is_json, output_path=output_path):
             args.func(args)
     except Exception as exc:
         if is_json:

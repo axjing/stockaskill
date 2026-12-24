@@ -5,7 +5,8 @@ import contextlib
 import io
 import json
 import sys
-from typing import Iterator, Optional, TextIO
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional, TextIO
 
 from config import load_config
 
@@ -14,6 +15,7 @@ load_config()
 _DEFAULT_BADGE = "--"
 _SCORE_BADGES = [(65, "##"), (35, "==")]
 _JSON_STDOUT: Optional[TextIO] = None
+_JSON_OUTPUT_PATH: Optional[str] = None
 
 
 def _is_json_mode(args: argparse.Namespace) -> bool:
@@ -22,11 +24,16 @@ def _is_json_mode(args: argparse.Namespace) -> bool:
 
 
 @contextlib.contextmanager
-def json_stdout_guard(enabled: bool) -> Iterator[None]:
+def json_stdout_guard(enabled: bool, output_path: str = "") -> Iterator[None]:
     """Suppress decorative stdout writes in JSON mode and preserve real stdout."""
-    global _JSON_STDOUT
+    global _JSON_STDOUT, _JSON_OUTPUT_PATH
+    prev_out_path = _JSON_OUTPUT_PATH
+    _JSON_OUTPUT_PATH = output_path.strip() or None
     if not enabled:
-        yield
+        try:
+            yield
+        finally:
+            _JSON_OUTPUT_PATH = prev_out_path
         return
     prev_out = _JSON_STDOUT
     _JSON_STDOUT = sys.stdout
@@ -36,6 +43,7 @@ def json_stdout_guard(enabled: bool) -> Iterator[None]:
             yield
     finally:
         _JSON_STDOUT = prev_out
+        _JSON_OUTPUT_PATH = prev_out_path
 
 
 from data_engine import (  # noqa: E402
@@ -70,10 +78,14 @@ def _cmd_output(args: argparse.Namespace) -> tuple:
 
     Returns (output_dir, fmt).
     """
+    global _JSON_OUTPUT_PATH
     output_dir = getattr(args, "output_dir", "reports")
     fmt = getattr(args, "format", "both")
     if getattr(args, "json", False):
         fmt = "json"
+    out_path = str(getattr(args, "output", "") or "").strip()
+    if out_path and _JSON_OUTPUT_PATH is None:
+        _JSON_OUTPUT_PATH = out_path
     return (output_dir, fmt)
 
 
@@ -86,13 +98,58 @@ def _cmd_error(msg: str, show_traceback: bool = False) -> None:
         traceback.print_exc(file=sys.stderr)
 
 
+def _compact_json_summary(payload: Any) -> Dict[str, Any]:
+    """Build a compact summary dict for --output file mode."""
+    summary: Dict[str, Any] = {}
+    if not isinstance(payload, dict):
+        return summary
+    for key in (
+        "market",
+        "preset",
+        "status",
+        "ok",
+        "count",
+        "total",
+        "error_count",
+        "warn_count",
+        "table_count",
+        "checks_run",
+        "latest_date",
+    ):
+        if key in payload:
+            summary[key] = payload[key]
+    for list_key in ("candidates", "results", "issues", "symbols", "rows"):
+        val = payload.get(list_key)
+        if isinstance(val, list):
+            summary[f"{list_key}_count"] = len(val)
+    return summary
+
+
 def _emit_json(payload: dict) -> None:
-    """Write a minified JSON payload to the preserved stdout."""
+    """Write a minified JSON payload to stdout or --output file with summary."""
+    global _JSON_OUTPUT_PATH
     target = _JSON_STDOUT if _JSON_STDOUT is not None else sys.stdout
-    print(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str),
-        file=target,
+    serialized = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), default=str
     )
+    if _JSON_OUTPUT_PATH:
+        out_file = Path(_JSON_OUTPUT_PATH)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(serialized, encoding="utf-8")
+        _JSON_OUTPUT_PATH = None
+        envelope = {
+            "output_path": str(out_file),
+            "bytes": len(serialized.encode("utf-8")),
+            "summary": _compact_json_summary(payload),
+        }
+        print(
+            json.dumps(
+                envelope, ensure_ascii=False, separators=(",", ":"), default=str
+            ),
+            file=target,
+        )
+        return
+    print(serialized, file=target)
 
 
 def _save_report(
@@ -168,10 +225,10 @@ def _print_pool_summary(market: str) -> None:
     print(f"  {name}: {', '.join(parts)} (updated={updated_at})")
 
 
-def _safe_market_regime(market: str) -> dict:
+def _safe_market_regime(market: str, cached_only: bool = False) -> dict:
     """Return a best-effort market regime analysis."""
     try:
-        return analyze_market_regime(market)
+        return analyze_market_regime(market, cached_only=cached_only)
     except Exception as exc:
         return {
             "market": market,

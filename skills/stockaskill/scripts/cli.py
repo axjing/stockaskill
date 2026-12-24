@@ -35,6 +35,14 @@ def _common_output_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Directly output JSON to stdout for Agent tool consumption",
     )
+    parser.add_argument(
+        "--output",
+        default="",
+        help=(
+            "Write full JSON payload to path and print a compact summary "
+            "envelope to stdout (used with --json)"
+        ),
+    )
 
 
 # -- Individual command parsers -----------------------------------------------
@@ -285,6 +293,11 @@ def _add_portfolio(sub: argparse._SubParsersAction, func: Callable) -> None:
         default=3,
         help="Backtest lookback years (default 3)",
     )
+    p.add_argument(
+        "--track",
+        action="store_true",
+        help="Register generated portfolio positions into active tracking",
+    )
     _common_output_args(p)
     p.set_defaults(func=func)
 
@@ -309,7 +322,10 @@ def _add_screen(sub: argparse._SubParsersAction, func: Callable) -> None:
     )
     p.add_argument("--top", type=int, default=10, help="Number of results")
     p.add_argument(
-        "--min-mcap", type=float, default=0, help="Minimum market cap filter"
+        "--min-mcap",
+        type=float,
+        default=0,
+        help="Minimum market cap filter in 亿元 (e.g., 100 = 100亿元)",
     )
     p.add_argument("--sector", default=None, help="Sector filter")
     p.add_argument(
@@ -642,8 +658,18 @@ def _add_backtest(sub: argparse._SubParsersAction, func: Callable) -> None:
 
 
 def _add_scheduler(sub: argparse._SubParsersAction, func: Callable) -> None:
-    p = sub.add_parser("scheduler", help="Run scheduled analysis")
+    p = sub.add_parser(
+        "scheduler",
+        aliases=["daily-check"],
+        help="Run daily portfolio/watchlist check (sync + regime + alerts)",
+    )
     p.add_argument("--run-now", action="store_true")
+    p.add_argument("--market", default="A", help="Market (A/HK/US)")
+    p.add_argument(
+        "--skip-sync",
+        action="store_true",
+        help="Skip incremental market sync before checking alerts",
+    )
     _common_output_args(p)
     p.set_defaults(func=func)
 
@@ -673,6 +699,28 @@ def _add_cache(sub: argparse._SubParsersAction, func: Callable) -> None:
     p_engine = cache_sub.add_parser("engine", help="Show the active storage engine")
     _common_output_args(p_engine)
     p_engine.set_defaults(func=func)
+    p_validate = cache_sub.add_parser(
+        "validate",
+        help="Run SQL invariant quality checks on DuckDB cache",
+    )
+    p_validate.add_argument(
+        "--market",
+        default="",
+        help="Optional market filter (A/HK/US/FUND)",
+    )
+    p_validate.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if any error-severity check fails",
+    )
+    _common_output_args(p_validate)
+    p_validate.set_defaults(func=func)
+    p_describe = cache_sub.add_parser(
+        "describe",
+        help="Describe DuckDB tables, columns, row counts, and date coverage",
+    )
+    _common_output_args(p_describe)
+    p_describe.set_defaults(func=func)
 
 
 def _add_risk_alert(sub: argparse._SubParsersAction, func: Callable) -> None:

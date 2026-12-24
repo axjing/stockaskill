@@ -14,6 +14,18 @@ from report_generator import (
 from commands._common import _badge, _cmd_output, _save_report
 
 
+def _fmt_ratio_pct(value: object) -> str:
+    """Format a decimal or percentage ratio for investor CLI display."""
+    if not isinstance(value, (int, float, str)):
+        return "N/A"
+    try:
+        num = float(value)
+    except ValueError:
+        return "N/A"
+    pct = num * 100.0 if abs(num) <= 1.5 else num
+    return f"{pct:.2f}%"
+
+
 def cmd_analyze(args: argparse.Namespace) -> None:
     """Analyze a single stock: K-line + valuation + fundamentals."""
     code = args.code
@@ -28,11 +40,17 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     fund = get_fundamentals(code, market, cached_only=True)
     report_data = {"code": code, "market": market}
     if fund:
-        print(f"  PE(TTM): {fund.get('pe_ttm', 'N/A')}")
-        print(f"  PB:      {fund.get('pb', 'N/A')}")
-        print(f"  ROE:     {fund.get('roe', 'N/A')}")
-        print(f"  DivYld:  {fund.get('dividend_yield', 'N/A')}%")
-        print(f"  MktCap:  {fund.get('market_cap', 0):,.0f}")
+        pe_disp = fund.get("pe_ttm")
+        pb_disp = fund.get("pb")
+        mcap_val = fund.get("market_cap")
+        print(f"  PE(TTM): {pe_disp if pe_disp is not None else 'N/A'}")
+        print(f"  PB:      {pb_disp if pb_disp is not None else 'N/A'}")
+        print(f"  ROE:     {_fmt_ratio_pct(fund.get('roe'))}")
+        print(f"  DivYld:  {_fmt_ratio_pct(fund.get('dividend_yield'))}")
+        if mcap_val is not None:
+            print(f"  MktCap:  {float(mcap_val):,.0f}")
+        else:
+            print("  MktCap:  N/A")
         report_data["fundamentals"] = {
             k: fund.get(k)
             for k in (

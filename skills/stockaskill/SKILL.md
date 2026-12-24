@@ -177,7 +177,7 @@ Present results:
 
 ### 2. Vectorized cross-sectional screening (`screen`)
 
-Sub-second DuckDB screening with tradability & liquidity filters (consumes `factor_daily_snapshot` when fresh):
+Sub-second DuckDB screening with tradability & liquidity filters (consumes `factor_daily_snapshot` or fresh `market_scan_snapshot`; `--min-mcap` is in 亿元):
 
     "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" screen --market <A|HK|US> --preset <momentum_enhanced|low_vol|deep_value> --top <N>
 
@@ -208,9 +208,9 @@ does not execute shell commands or background jobs.
 
 Outputs include **Trade Execution Orders (拟委托执行清单)** with A-share 100-share board-lot rounding and cash reserve tracking.
 
-Goal-constrained SLSQP optimization (with 70/30 out-of-sample validation and drawdown-budgeted cash scaling):
+Goal-constrained SLSQP optimization (with train-window universe selection, 70/30 out-of-sample validation, sell stamp-tax accounting, and optional `--track`):
 
-    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" portfolio --optimize --target-cagr 0.08 --max-drawdown 0.05 --top-k 5 --capital 500000 --market <A|HK|US>
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" portfolio --optimize --target-cagr 0.08 --max-drawdown 0.05 --top-k 5 --capital 500000 --market <A|HK|US> [--track]
 
 Fixed-codes portfolio:
 
@@ -285,11 +285,13 @@ Bounded sync and diagnostics:
 
 Operational commands:
 
-    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scheduler --run-now  # diagnose all watchlist
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" daily-check --market <A|HK|US>  # sync scope + regime + track/thesis alerts + watchlist
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" scheduler --run-now               # alias of daily-check
     "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache stats          # cache stats
     "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache cleanup --days 30  # purge old entries
     "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache engine         # show active engine
-    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache stats          # inspect active DuckDB cache
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache validate --market <A|HK|US|FUND>  # SQL invariant checks
+    "$SKILL/.venv/bin/python" "$SKILL/scripts/run.py" cache describe       # schema and coverage summary
 
 ## Output guidelines
 
@@ -314,7 +316,9 @@ Use indicators for scannability:
 
 ### JSON output (--format json):
 
-All scripts accept --format json,md,both,none. JSON for programmatic use, MD for readable reports.
+All scripts accept `--format json,md,both,none`. JSON for programmatic use, MD for readable reports.
+For large payloads (full-market screens, diagnostics, or cache dumps), pass `--json --output reports/<name>.json` so the full JSON is written to disk and only a compact summary envelope (`output_path`, `bytes`, `summary`) is emitted to `stdout`.
+Missing fundamental values are preserved as `null` / undisclosed rather than coerced to `0`—do not interpret missing metrics as zero valuation or zero leverage.
 
 ### Language:
 

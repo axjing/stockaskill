@@ -213,3 +213,39 @@ class TestFactorDailySnapshot:
         assert result["coverage_ratio"] == 0.0
         assert result["requested"] == 0
         assert cache.get_factor_daily_snapshot(_TODAY, market="A") == []
+
+    def test_bulk_unpatched_path_writes_all_codes(self, cache):
+        codes = [f"6000{i:02d}" for i in range(15)]
+        pool_rows = [
+            {
+                "market": "A",
+                "code": code,
+                "name": f"Stock {code}",
+                "sector": "Tech",
+                "industry": "Software",
+                "list_date": "2010-01-01",
+                "total_market_cap": 1e11 * (idx + 1),
+                "is_active": 1,
+                "updated_at": _TODAY,
+            }
+            for idx, code in enumerate(codes)
+        ]
+        cache.upsert_stock_pool(pool_rows)
+        base_bars = _kline(days=250)
+        all_bars = [
+            dict(bar, market="A", code=code) for code in codes for bar in base_bars
+        ]
+        cache.upsert_daily_price(all_bars)
+        cache.upsert_factor_snapshot(
+            [_fundamentals(code, pe=10.0 + idx) for idx, code in enumerate(codes)]
+        )
+        latest_bar_date = base_bars[0]["date"]
+        with patch("data_engine.daily_snapshot.get_cache", return_value=cache):
+            result = build_factor_daily_snapshot(
+                market="A",
+                codes=codes,
+                as_of_date=latest_bar_date,
+            )
+        assert result["written"] == 15
+        rows = cache.get_factor_daily_snapshot(latest_bar_date, market="A")
+        assert len(rows) == 15

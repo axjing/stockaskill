@@ -1,7 +1,7 @@
 """Base factor class and normalization utilities."""
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 from config import get as cfg_get
@@ -125,3 +125,15 @@ class Factor(ABC):
             return v
         except (TypeError, ValueError):
             return default
+
+    def _safe_opt(self, val: Any) -> Optional[float]:
+        """Safely convert to float, preserving None when missing/NaN."""
+        if val is None:
+            return None
+        try:
+            v = float(val)
+            if v != v:  # NaN check
+                return None
+            return v
+        except (ValueError, TypeError):
+            return None

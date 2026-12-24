@@ -1,12 +1,11 @@
 """Composite factor analyzer: aggregates all 7 factors + F-Score."""
 
 from datetime import datetime
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from cache import get_cache
 from config import preset_factor_weights
 from data_engine import get_fundamentals, get_kline
-from utils import safe_float
 
 from factors.base import Factor
 from factors.growth import GrowthFactor
@@ -148,43 +147,53 @@ class CompositeAnalyzer:
         8. Gross margin > 20% (quality proxy)
         9. Net margin > 0 (efficiency proxy)
         """
+        def _opt_num(val: Any) -> Optional[float]:
+            if val is None:
+                return None
+            try:
+                num = float(val)
+                return None if num != num else num
+            except (TypeError, ValueError):
+                return None
+
         score = 0
-        roa = fundamentals.get("roa", 0) or 0
-        if not roa:
-            roa = fundamentals.get("roe", 0) or 0  # fallback: ROE as ROA proxy
-        eps = fundamentals.get("eps", 0) or 0
-        profit_g = fundamentals.get("profit_growth", 0) or 0
-        debt = fundamentals.get("debt_ratio", 0) or 0
-        curr = fundamentals.get("current_ratio", 0) or 0
-        gm = safe_float(fundamentals.get("gross_margin", 0))
-        net_m = safe_float(fundamentals.get("net_margin", 0))
+        roa = _opt_num(fundamentals.get("roa"))
+        if roa is None:
+            roa = _opt_num(fundamentals.get("roe"))  # fallback: ROE as ROA proxy
+        eps = _opt_num(fundamentals.get("eps"))
+        profit_g = _opt_num(fundamentals.get("profit_growth"))
+        debt = _opt_num(fundamentals.get("debt_ratio"))
+        curr = _opt_num(fundamentals.get("current_ratio"))
+        gm = _opt_num(fundamentals.get("gross_margin"))
+        net_m = _opt_num(fundamentals.get("net_margin"))
+        rev_g = _opt_num(fundamentals.get("revenue_growth"))
 
         # 1. ROA > 0
-        if roa > 0:
+        if roa is not None and roa > 0:
             score += 1
         # 2. Positive EPS (cash flow proxy)
-        if eps > 0:
+        if eps is not None and eps > 0:
             score += 1
         # 3. Profit growth > 0
-        if profit_g > 0:
+        if profit_g is not None and profit_g > 0:
             score += 1
         # 4. Accrual: EPS positive and growing
-        if eps > 0 and profit_g > 0:
+        if eps is not None and eps > 0 and profit_g is not None and profit_g > 0:
             score += 1
-        # 5. Low leverage
-        if debt < 0.5:
+        # 5. Low leverage (missing debt_ratio must not earn a free safety point)
+        if debt is not None and debt < 0.5:
             score += 1
         # 6. Good liquidity
-        if curr > 1:
+        if curr is not None and curr > 1:
             score += 1
         # 7. Revenue growth > 0 (proxy for no economic deterioration)
-        if safe_float(fundamentals.get("revenue_growth", 0)) > 0:
+        if rev_g is not None and rev_g > 0:
             score += 1
         # 8. Gross margin > 20% (proxy for margin quality)
-        if gm > 0.2:
+        if gm is not None and gm > 0.2:
             score += 1
         # 9. Net margin > 0 (proxy for asset efficiency)
-        if net_m > 0:
+        if net_m is not None and net_m > 0:
             score += 1
 
         return score
