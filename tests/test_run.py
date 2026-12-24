@@ -96,9 +96,9 @@ def test_cmd_route_recommends_opportunity_scan(capsys):
 
     output = capsys.readouterr().out
     assert "Intent: opportunity_scan" in output
-    assert "python stockaskill/scripts/run.py market-regime A" in output
+    assert "python skills/stockaskill/scripts/run.py market-regime A" in output
     assert (
-        "python stockaskill/scripts/run.py screen --market A --top 5"
+        "python skills/stockaskill/scripts/run.py screen --market A --top 5"
         in output
     )
 
@@ -154,7 +154,8 @@ def test_cmd_route_recommends_theme_research(capsys):
     output = capsys.readouterr().out
     assert "Intent: theme_research" in output
     assert (
-        "python stockaskill/scripts/run.py theme-scan <THEME> --market A --top 3"
+        "python skills/stockaskill/scripts/run.py theme-scan <THEME> "
+        "--market A --top 3"
         in output
     )
 
@@ -868,6 +869,8 @@ def test_cmd_scan_prints_market_regime_summary(capsys):
         {"code": "601318", "name": "PingAn", "total_score": 70.0, "f_score": 5}
     ]
 
+    mock_cache = patch("commands.scan.get_cache").start().return_value
+    mock_cache.is_market_data_empty.return_value = False
     try:
         with patch("commands.scan._safe_market_regime", return_value=regime):
             with patch("commands.scan._save_report"):
@@ -928,6 +931,16 @@ def test_cmd_scan_snapshot_reads_cached_snapshot(capsys):
         },
     }
 
+    mock_cache = patch("commands.scan.get_cache").start().return_value
+    mock_cache.is_market_data_empty.return_value = False
+    patch(
+        "commands.scan._safe_market_regime",
+        return_value={
+            "posture": "neutral",
+            "posture_label": "中性",
+            "risk_budget": 0.6,
+        },
+    ).start()
     try:
         with patch("commands.scan._save_report"):
             cmd_scan(args)
@@ -1000,6 +1013,16 @@ def test_cmd_scan_refresh_triggers_snapshot_build(capsys):
         "summary": scanner.refresh_snapshot.return_value,
     }
 
+    mock_cache = patch("commands.scan.get_cache").start().return_value
+    mock_cache.is_market_data_empty.return_value = False
+    patch(
+        "commands.scan._safe_market_regime",
+        return_value={
+            "posture": "neutral",
+            "posture_label": "中性",
+            "risk_budget": 0.6,
+        },
+    ).start()
     try:
         with patch("commands.scan._save_report"):
             cmd_scan(args)
@@ -1040,6 +1063,16 @@ def test_cmd_scan_auto_falls_back_to_realtime_when_snapshot_missing(capsys):
         {"code": "601318", "name": "PingAn", "total_score": 78.0, "f_score": 6}
     ]
 
+    mock_cache = patch("commands.scan.get_cache").start().return_value
+    mock_cache.is_market_data_empty.return_value = False
+    patch(
+        "commands.scan._safe_market_regime",
+        return_value={
+            "posture": "neutral",
+            "posture_label": "中性",
+            "risk_budget": 0.6,
+        },
+    ).start()
     try:
         with patch("commands.scan._save_report"):
             cmd_scan(args)
@@ -1075,6 +1108,16 @@ def test_cmd_scan_realtime_uses_candidate_mode(capsys):
         {"code": "601318", "name": "PingAn", "total_score": 70.0, "f_score": 5}
     ]
 
+    mock_cache = patch("commands.scan.get_cache").start().return_value
+    mock_cache.is_market_data_empty.return_value = False
+    patch(
+        "commands.scan._safe_market_regime",
+        return_value={
+            "posture": "neutral",
+            "posture_label": "中性",
+            "risk_budget": 0.6,
+        },
+    ).start()
     try:
         with patch("commands.scan._save_report"):
             cmd_scan(args)
@@ -1121,7 +1164,19 @@ def test_cmd_scan_screen_mode(capsys):
                 "metrics": {},
             },
         ]
-        with patch("commands.scan._save_report"):
+        with (
+            patch("commands.scan.get_cache") as mock_get_cache,
+            patch(
+                "commands.scan._safe_market_regime",
+                return_value={
+                    "posture": "neutral",
+                    "posture_label": "中性",
+                    "risk_budget": 0.6,
+                },
+            ),
+            patch("commands.scan._save_report"),
+        ):
+            mock_get_cache.return_value.is_market_data_empty.return_value = False
             cmd_scan(args)
 
     output = capsys.readouterr().out

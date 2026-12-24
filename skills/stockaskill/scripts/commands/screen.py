@@ -82,7 +82,7 @@ def cmd_screen(args: argparse.Namespace) -> None:
                 score=float(item.get("score", 60.0)),
                 current_price=float(item.get("current_price", 0.0)),
             )
-        portfolio = builder.build(position_method="fixed")
+        portfolio = builder.build(position_method="fixed", cached_only=True)
         if not is_json:
             print(portfolio.summary())
 

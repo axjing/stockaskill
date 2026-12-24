@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from cache import get_cache
 from config import get as cfg_get
-from utils import normalize_code_for_market
+from utils import _board, normalize_code_for_market
 
 from data_engine import get_fund_nav, get_fundamentals, get_kline
 from data_engine.config import _market_supports_fundamentals
@@ -157,7 +157,13 @@ def _check_history(
 
     if market == "A":
         rows = cache.get_daily_price(code, market=market)
-        max_ret_pct = float(_dq("max_daily_ret_pct", 11.0))
+        board = _board(code, "A")
+        if board in ("GEM", "STAR"):
+            max_ret_pct = float(_dq("max_daily_ret_pct_gem", 21.0))
+        elif board == "BJ":
+            max_ret_pct = float(_dq("max_daily_ret_pct_bj", 31.0))
+        else:
+            max_ret_pct = float(_dq("max_daily_ret_pct", 11.0))
         for i in range(max(0, len(rows) - 60)):
             close = float(rows[i].get("close", 0) or 0)
             prev_close = float(rows[i + 1].get("close", 0) or 0)
@@ -471,22 +477,27 @@ def run_data_quality_repair(
         errors: List[str] = []
         calls = 0
         if "history" in kinds and any(issue_map.get("history", [])):
+            hist_issues = issue_map.get("history", [])
             repair_days = 365
-            gap_days = int(
-                _check_history(cache, code, market, expected).get("gap_days", 0)
-            )
+            gap_days = int(gap_by_kind.get("history", 0) or 0)
             if gap_days > repair_days:
                 repair_days = gap_days + int(_dq("repair_padding_days", 3))
+            needs_force = "implausible_return" in hist_issues
+            needs_full = (
+                repair_days > 365
+                or "missing_history" in hist_issues
+                or "insufficient_history" in hist_issues
+            )
             try:
                 if market == "FUND":
-                    get_fund_nav(code, repair_days, force_refresh=True)
+                    get_fund_nav(code, repair_days, force_refresh=needs_force)
                 else:
                     get_kline(
                         code,
                         market,
                         days=repair_days,
-                        force_refresh=True,
-                        full_history=repair_days > 365,
+                        force_refresh=needs_force,
+                        full_history=needs_full,
                     )
                 calls += 1
             except Exception as exc:  # noqa: BLE001 - keep going per symbol

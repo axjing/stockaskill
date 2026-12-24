@@ -63,6 +63,8 @@ DOCUMENTED_COMMANDS = [
     ["track", "check", "--market", "A"],
     ["track", "close", "abc", "--json"],
     ["scheduler", "--run-now"],
+    ["daily-check", "--market", "A", "--skip-sync", "--json"],
+    ["portfolio", "--optimize", "--market", "A", "--track"],
 ]
 
 

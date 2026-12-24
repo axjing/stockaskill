@@ -31,15 +31,20 @@ def _normalize_preset(preset: str) -> str:
     return _PRESET_ALIASES.get(preset, preset)
 
 
-def _score_expression(preset: str) -> str:
+def _score_expression(preset: str, alias: str = "fds") -> str:
     """Build a SQL score expression from the single config weight source."""
     weights = preset_factor_weights(_normalize_preset(preset))
     terms = [
-        f"({float(weight):.6f} * COALESCE(fds.{_FACTOR_COLUMNS[name]}, 0))"
+        f"({float(weight):.6f} * COALESCE({alias}.{_FACTOR_COLUMNS[name]}, 0))"
         for name, weight in weights.items()
         if weight and name in _FACTOR_COLUMNS
     ]
     return "(" + " + ".join(terms) + ")" if terms else "0.0"
+
+
+def _min_mcap_to_yuan(min_mcap: float) -> float:
+    """Convert minimum market cap filter from 亿元 to yuan."""
+    return float(min_mcap) * 1e8 if min_mcap and min_mcap > 0 else 0.0
 
 
 def _quality_filter(alias: str) -> str:
@@ -153,19 +158,20 @@ class DuckDBScreener:
             List of ranked candidate dicts with score and metrics.
         """
         preset = _normalize_preset(preset)
+        min_mcap_yuan = _min_mcap_to_yuan(min_mcap)
 
         if self.engine is None:
             from advisor.scanner import MarketScanner
 
             return MarketScanner().scan_top(
-                market=market, top_n=top_n, sector=sector, min_mcap=min_mcap
+                market=market, top_n=top_n, sector=sector, min_mcap=min_mcap_yuan
             )
 
         snapshot_results = self._try_screen_from_snapshot(
             market=market,
             preset=preset,
             top_n=top_n,
-            min_mcap=min_mcap,
+            min_mcap=min_mcap_yuan,
             sector=sector,
         )
         if snapshot_results is not None:
@@ -175,7 +181,7 @@ class DuckDBScreener:
             return self._screen_low_vol(
                 market=market,
                 top_n=top_n,
-                min_mcap=min_mcap,
+                min_mcap=min_mcap_yuan,
                 sector=sector,
                 lookback_days=lookback_days,
             )
@@ -183,7 +189,7 @@ class DuckDBScreener:
             return self._screen_value(
                 market=market,
                 top_n=top_n,
-                min_mcap=min_mcap,
+                min_mcap=min_mcap_yuan,
                 sector=sector,
                 lookback_days=lookback_days,
             )
@@ -191,12 +197,38 @@ class DuckDBScreener:
             return self._screen_momentum(
                 market=market,
                 top_n=top_n,
-                min_mcap=min_mcap,
+                min_mcap=min_mcap_yuan,
                 sector=sector,
                 lookback_days=lookback_days,
             )
 
     def _try_screen_from_snapshot(
+        self,
+        market: str,
+        preset: str,
+        top_n: int,
+        min_mcap: float,
+        sector: Optional[str],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Use factor_daily_snapshot first, bridging to market_scan_snapshot."""
+        results = self._try_screen_from_daily_snapshot(
+            market=market,
+            preset=preset,
+            top_n=top_n,
+            min_mcap=min_mcap,
+            sector=sector,
+        )
+        if results is not None:
+            return results
+        return self._try_screen_from_scan_snapshot(
+            market=market,
+            preset=preset,
+            top_n=top_n,
+            min_mcap=min_mcap,
+            sector=sector,
+        )
+
+    def _try_screen_from_daily_snapshot(
         self,
         market: str,
         preset: str,
@@ -322,7 +354,10 @@ class DuckDBScreener:
                         "current_price": round(
                             float(r.get("current_price", 0) or 0), 2
                         ),
-                        "score": round(float(r.get("score", 0) or 0), 2),
+                        "score": round(
+                            min(100.0, max(0.0, float(r.get("score", 0) or 0))),
+                            2,
+                        ),
                         "source": "factor_daily_snapshot",
                         "metrics": {
                             "ret_6m": round(float(r.get("ret_6m", 0) or 0) * 100, 2),
@@ -335,6 +370,159 @@ class DuckDBScreener:
                     }
                 )
             return results
+        except Exception:
+            return None
+
+    def _try_screen_from_scan_snapshot(
+        self,
+        market: str,
+        preset: str,
+        top_n: int,
+        min_mcap: float,
+        sector: Optional[str],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Bridge screen queries to fresh market_scan_snapshot rows."""
+        try:
+            if not hasattr(self.engine, "fetchall"):
+                return None
+            latest_price_date = self._get_latest_market_date(market)
+            snap_rows = self.engine.fetchall(
+                "SELECT MAX(trade_date) AS max_snap FROM market_scan_snapshot "
+                "WHERE market = ?",
+                (market,),
+            )
+            if (
+                not snap_rows
+                or not isinstance(snap_rows[0], dict)
+                or not isinstance(snap_rows[0].get("max_snap"), str)
+            ):
+                return None
+            snap_date = str(snap_rows[0]["max_snap"])[:10]
+            if not latest_price_date or snap_date < self._get_min_active_date(
+                market, max_stale_days=3
+            ):
+                return None
+            cnt_rows = self.engine.fetchall(
+                "SELECT COUNT(*) AS cnt FROM market_scan_snapshot "
+                "WHERE market = ? AND trade_date = ? AND eligible = 1 "
+                "AND is_st = 0",
+                (market, snap_date),
+            )
+            cnt_val = (
+                cnt_rows[0].get("cnt", 0)
+                if cnt_rows and isinstance(cnt_rows[0], dict)
+                else 0
+            )
+            if not isinstance(cnt_val, (int, float)) or cnt_val < 50:
+                return None
+
+            score_expr = _score_expression(preset, alias="mss")
+            min_amount = float(cfg_get("min_avg_amount_20d", 20000000))
+            liquidity_filter = (
+                f"AND liq.avg_amount_20d >= {min_amount:.2f} "
+                f"AND {_quality_filter('liq')}"
+            )
+            sector_filter = "AND sp.sector = ?" if sector else ""
+            mcap_filter = "AND sp.total_market_cap >= ?" if min_mcap > 0 else ""
+            params: List[Any] = [market, market, market, snap_date]
+            if sector:
+                params.append(sector)
+            if min_mcap > 0:
+                params.append(min_mcap)
+            params.append(top_n)
+
+            sql = f"""
+            SELECT
+                mss.code,
+                COALESCE(NULLIF(sp.name, ''), mss.code) AS name,
+                COALESCE(sp.sector, '') AS sector,
+                COALESCE(sp.industry, '') AS industry,
+                COALESCE(sp.total_market_cap, 0) AS market_cap,
+                COALESCE(liq.latest_date, mss.trade_date) AS latest_date,
+                COALESCE(liq.close, 0) AS current_price,
+                COALESCE(lf.pe_ttm, 0) AS pe_ttm,
+                COALESCE(lf.pb, 0) AS pb,
+                COALESCE(lf.roe, 0) AS roe,
+                mss.f_score,
+                {score_expr} AS score
+            FROM market_scan_snapshot mss
+            LEFT JOIN stock_pool sp
+                ON mss.code = sp.code AND mss.market = sp.market
+            LEFT JOIN (
+                SELECT
+                    code,
+                    market,
+                    date AS latest_date,
+                    close,
+                    quality_flags,
+                    AVG(amount) OVER (
+                        PARTITION BY code ORDER BY date
+                        ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+                    ) AS avg_amount_20d,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY code ORDER BY date DESC
+                    ) AS rn
+                FROM daily_price
+                WHERE market = ?
+            ) liq
+                ON liq.code = mss.code
+                AND liq.market = mss.market
+                AND liq.rn = 1
+            LEFT JOIN (
+                SELECT
+                    code,
+                    market,
+                    pe_ttm,
+                    pb,
+                    roe,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY code ORDER BY date DESC
+                    ) AS rn
+                FROM factor_snapshot
+                WHERE market = ?
+            ) lf
+                ON lf.code = mss.code
+                AND lf.market = mss.market
+                AND lf.rn = 1
+            WHERE mss.market = ?
+              AND mss.trade_date = ?
+              AND mss.eligible = 1
+              AND mss.is_st = 0
+              AND mss.is_new_listing = 0
+              AND COALESCE(liq.close, 0) > 2.0
+              {liquidity_filter}
+              {sector_filter}
+              {mcap_filter}
+            ORDER BY score DESC
+            LIMIT ?
+            """
+            raw = self.engine.fetchall(sql, tuple(params))
+            if not raw:
+                return None
+            return [
+                {
+                    "code": r["code"],
+                    "name": r.get("name", r["code"]),
+                    "sector": r.get("sector", ""),
+                    "industry": r.get("industry", ""),
+                    "market": market,
+                    "latest_date": r.get("latest_date", ""),
+                    "current_price": round(float(r.get("current_price", 0) or 0), 2),
+                    "score": round(
+                        min(100.0, max(0.0, float(r.get("score", 0) or 0))),
+                        2,
+                    ),
+                    "source": "market_scan_snapshot",
+                    "metrics": {
+                        "pe_ttm": round(float(r.get("pe_ttm", 0) or 0), 2),
+                        "pb": round(float(r.get("pb", 0) or 0), 2),
+                        "roe": round(float(r.get("roe", 0) or 0), 4),
+                        "f_score": int(r.get("f_score", 0) or 0),
+                        "market_cap": round(float(r.get("market_cap", 0) or 0), 2),
+                    },
+                }
+                for r in raw
+            ]
         except Exception:
             return None
 
@@ -447,6 +635,8 @@ class DuckDBScreener:
         raw = self.engine.fetchall(sql, tuple(params))
         results = []
         for r in raw:
+            raw_ret = float(r.get("score", 0) or 0)
+            bounded_score = min(100.0, max(0.0, 50.0 + raw_ret * 100.0))
             results.append(
                 {
                     "code": r["code"],
@@ -456,12 +646,13 @@ class DuckDBScreener:
                     "market": market,
                     "latest_date": r.get("latest_date", ""),
                     "current_price": round(float(r.get("current_price", 0)), 2),
-                    "score": round(float(r.get("score", 0)) * 100, 2),
+                    "score": round(bounded_score, 2),
                     "source": "screener_momentum_fallback",
                     "metrics": {
                         "ret_20d": round(float(r.get("ret_20d", 0) or 0) * 100, 2),
                         "ret_60d": round(float(r.get("ret_60d", 0) or 0) * 100, 2),
                         "ret_120d": round(float(r.get("ret_120d", 0) or 0) * 100, 2),
+                        "ret_weighted_pct": round(raw_ret * 100.0, 2),
                         "market_cap": round(float(r.get("market_cap", 0) or 0), 2),
                     },
                 }
@@ -564,7 +755,7 @@ class DuckDBScreener:
                     "market": market,
                     "latest_date": r.get("latest_date", ""),
                     "current_price": round(float(r.get("current_price", 0)), 2),
-                    "score": round(max(0, (0.50 - ann_vol)) * 200, 2),
+                    "score": round(min(100.0, max(0.0, (0.50 - ann_vol) * 200)), 2),
                     "source": "screener_low_vol_fallback",
                     "metrics": {
                         "annualized_vol": round(ann_vol * 100, 2),
@@ -649,9 +840,12 @@ class DuckDBScreener:
             COALESCE(lf.roe_pct, 0) as roe,
             COALESCE(lf.dividend_yield, 0) as dividend_yield,
             (
-                (100.0 / NULLIF(lf.pe_ttm, 0))
-                + 0.5 * COALESCE(lf.roe_pct, 0)
-                - 2.0 * COALESCE(lf.pb, 0)
+                (
+                    0.40
+                    * LEAST(1.0, GREATEST(0.0, (1.0 / NULLIF(lf.pe_ttm, 0)) / 0.25))
+                    + 0.30 * LEAST(1.0, GREATEST(0.0, (5.0 - lf.pb) / 4.5))
+                    + 0.30 * LEAST(1.0, GREATEST(0.0, lf.roe_pct / 25.0))
+                ) * 100.0
             ) as score
         FROM latest_p lp
         LEFT JOIN latest_f lf
@@ -686,7 +880,10 @@ class DuckDBScreener:
                     "market": market,
                     "latest_date": r.get("latest_date", ""),
                     "current_price": round(float(r.get("current_price", 0)), 2),
-                    "score": round(float(r.get("score", 0)), 2),
+                    "score": round(
+                        min(100.0, max(0.0, float(r.get("score", 0) or 0))),
+                        2,
+                    ),
                     "source": "screener_value_fallback",
                     "metrics": {
                         "pe_ttm": round(float(r.get("pe_ttm", 0)), 2),

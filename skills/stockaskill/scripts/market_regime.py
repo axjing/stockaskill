@@ -4,12 +4,15 @@ from math import sqrt
 from typing import Any, Dict, List, Sequence
 
 import numpy as np
+from cache import get_cache
 from config import get as cfg_get
 from data_engine import get_kline, get_market_index, get_stock_pool
 from data_readiness import ensure_market_index_ready, ensure_symbol_ready
 
 
-def analyze_market_regime(market: str = "A") -> Dict[str, Any]:
+def analyze_market_regime(
+    market: str = "A", cached_only: bool = False
+) -> Dict[str, Any]:
     """Analyze the current market posture for a supported market."""
     benchmark_code = str(
         cfg_get(
@@ -18,7 +21,9 @@ def analyze_market_regime(market: str = "A") -> Dict[str, Any]:
     )
     history_days = int(cfg_get("market_regime.history_days", 250) or 250)
 
-    benchmark_rows = _load_benchmark_rows(market, benchmark_code, history_days)
+    benchmark_rows = _load_benchmark_rows(
+        market, benchmark_code, history_days, cached_only=cached_only
+    )
     closes = _extract_closes(benchmark_rows)
     if len(closes) < 120:
         return {
@@ -58,7 +63,7 @@ def analyze_market_regime(market: str = "A") -> Dict[str, Any]:
     drawdown60 = _drawdown(closes[-60:])
     vol20 = _annualized_volatility(closes[-21:])
 
-    breadth = _compute_breadth(market)
+    breadth = _compute_breadth(market, cached_only=cached_only)
     breadth20 = float(breadth.get("above_ma20_ratio", 0.5) or 0.5)
     breadth60 = float(breadth.get("above_ma60_ratio", 0.5) or 0.5)
 
@@ -159,19 +164,26 @@ def summarize_market_regime(regime: Dict[str, Any]) -> str:
 
 
 def _load_benchmark_rows(
-    market: str, benchmark_code: str, history_days: int
+    market: str,
+    benchmark_code: str,
+    history_days: int,
+    cached_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Load benchmark rows for market posture analysis."""
     if market == "A":
-        ensure_market_index_ready(benchmark_code, history_days=history_days)
-        return get_market_index(benchmark_code, history_days)
-    ensure_symbol_ready(
-        benchmark_code,
-        market,
-        history_days=history_days,
-        need_fundamentals=False,
-    )
-    return get_kline(benchmark_code, market, days=history_days)
+        if not cached_only:
+            ensure_market_index_ready(benchmark_code, history_days=history_days)
+        return get_market_index(
+            benchmark_code, history_days, cached_only=cached_only
+        )
+    if not cached_only:
+        ensure_symbol_ready(
+            benchmark_code,
+            market,
+            history_days=history_days,
+            need_fundamentals=False,
+        )
+    return get_kline(benchmark_code, market, days=history_days, cached_only=cached_only)
 
 
 def _extract_closes(rows: Sequence[Dict[str, Any]]) -> List[float]:
@@ -230,10 +242,15 @@ def _risk_penalty(vol20: float, drawdown60: float) -> float:
     return volatility_penalty + drawdown_penalty
 
 
-def _compute_breadth(market: str) -> Dict[str, Any]:
+def _compute_breadth(market: str, cached_only: bool = False) -> Dict[str, Any]:
     """Estimate breadth from a bounded sample of the market pool."""
     import random
-    pool = get_stock_pool(market)
+
+    pool = (
+        get_cache().get_stock_pool(market)
+        if cached_only
+        else get_stock_pool(market)
+    )
     sample_limit = int(cfg_get("market_regime.breadth_sample_limit", 60) or 60)
     min_sample = int(cfg_get("market_regime.min_breadth_sample", 15) or 15)
     history_days = int(cfg_get("market_regime.breadth_history_days", 80) or 80)

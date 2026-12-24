@@ -21,6 +21,7 @@ from cache import get_cache
 from config import get as cfg_get
 from scipy.optimize import minimize
 
+from portfolio.position import lot_size_for_market
 from portfolio.risk import RiskMetrics
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class TargetPortfolioOptimizer:
         self.cost_rate = float(cfg_get("transaction_cost.one_way", 0.0015))
         self.commission = float(cfg_get("commission", 0.0003))
         self.slippage = float(cfg_get("slippage", 0.001))
+        self.stamp_tax = float(cfg_get("stamp_tax", 0.001))
         self.sector_cap = float(cfg_get("optimizer.sector_cap", 0.40))
         self.rebalance_every = int(cfg_get("optimizer.rebalance_every_days", 21))
 
@@ -124,18 +126,171 @@ class TargetPortfolioOptimizer:
         sharpe = float(self._risk(port_daily).sharpe_ratio())
         return cagr, mdd, sharpe, total_ret, duration_years
 
+    def _stamp_tax_for_market(self, market: str) -> float:
+        """Return sell stamp tax (exempt for ETFs/US)."""
+        return 0.0 if str(market).upper() in ("FUND", "US") else self.stamp_tax
+
+    def _select_train_window_universe(
+        self,
+        market: str,
+        lookback_start: str,
+        train_cutoff: str,
+        candidate_pool_size: int,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Screen candidate universe using only prices on/before train_cutoff."""
+        if not hasattr(self.cache, "engine") or not hasattr(
+            self.cache.engine, "fetchall"
+        ):
+            return {}
+        half = max(2, candidate_pool_size // 2)
+        min_amount = float(cfg_get("min_avg_amount_20d", 20000000))
+        sql = f"""
+        WITH windowed AS (
+            SELECT
+                dp.code,
+                dp.date,
+                dp.close,
+                dp.amount,
+                AVG(dp.amount) OVER (
+                    PARTITION BY dp.code ORDER BY dp.date
+                    ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+                ) AS avg_amount_20d,
+                LAG(dp.close, 60) OVER (
+                    PARTITION BY dp.code ORDER BY dp.date
+                ) AS close_60d,
+                (dp.close - LAG(dp.close) OVER (
+                    PARTITION BY dp.code ORDER BY dp.date
+                )) / NULLIF(LAG(dp.close) OVER (
+                    PARTITION BY dp.code ORDER BY dp.date
+                ), 0) AS daily_ret,
+                ROW_NUMBER() OVER (
+                    PARTITION BY dp.code ORDER BY dp.date DESC
+                ) AS rn
+            FROM daily_price dp
+            WHERE dp.market = ? AND dp.date >= ? AND dp.date <= ?
+        ),
+        stats AS (
+            SELECT
+                code,
+                MAX(CASE WHEN rn = 1 THEN close ELSE 0 END) AS latest_close,
+                MAX(CASE WHEN rn = 1 THEN close_60d ELSE 0 END) AS close_60d,
+                MAX(CASE WHEN rn = 1 THEN avg_amount_20d ELSE 0 END) AS avg_amount_20d,
+                STDDEV_POP(CASE WHEN rn <= 60 THEN daily_ret END) * SQRT(252)
+                    AS ann_vol,
+                COUNT(*) AS obs_days
+            FROM windowed
+            GROUP BY code
+            HAVING COUNT(*) >= 60
+        ),
+        filtered AS (
+            SELECT
+                s.code,
+                COALESCE(NULLIF(sp.name, ''), s.code) AS name,
+                COALESCE(sp.sector, '') AS sector,
+                CASE
+                    WHEN s.close_60d > 0
+                    THEN (s.latest_close - s.close_60d) / s.close_60d
+                    ELSE 0.0
+                END AS mom_60d,
+                s.ann_vol
+            FROM stats s
+            LEFT JOIN stock_pool sp
+                ON s.code = sp.code AND sp.market = ?
+            WHERE s.latest_close > 2.0
+              AND s.avg_amount_20d >= {min_amount:.2f}
+              AND s.ann_vol > 0
+              AND (sp.is_active IS NULL OR sp.is_active = 1)
+              AND COALESCE(sp.name, '') NOT LIKE '%ST%'
+              AND COALESCE(sp.name, '') NOT LIKE '%退%'
+        ),
+        mom_top AS (
+            SELECT code, name, sector, mom_60d AS pool_score
+            FROM filtered
+            ORDER BY mom_60d DESC
+            LIMIT ?
+        ),
+        vol_top AS (
+            SELECT code, name, sector, (1.0 / ann_vol) AS pool_score
+            FROM filtered
+            ORDER BY ann_vol ASC
+            LIMIT ?
+        )
+        SELECT * FROM mom_top
+        UNION ALL
+        SELECT * FROM vol_top
+        """
+        try:
+            rows = self.cache.engine.fetchall(
+                sql,
+                (market, lookback_start, train_cutoff, market, half, half),
+            )
+        except Exception:
+            return {}
+        if not rows or not isinstance(rows[0], dict) or "pool_score" not in rows[0]:
+            return {}
+        candidates: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            code = str(row.get("code", "")).strip()
+            if code and code not in candidates:
+                candidates[code] = {
+                    "code": code,
+                    "name": str(row.get("name", code) or code),
+                    "sector": str(row.get("sector", "") or ""),
+                }
+        return candidates
+
+    @staticmethod
+    def _select_diverse_top_k(
+        eligible_codes: List[str],
+        train_rets: Dict[str, np.ndarray],
+        indiv_sharpe: Dict[str, float],
+        top_k: int,
+        max_corr: float = 0.85,
+    ) -> List[str]:
+        """Select top_k symbols ordered by train Sharpe while capping pairwise corr."""
+        ranked = sorted(eligible_codes, key=lambda c: indiv_sharpe[c], reverse=True)
+        selected: List[str] = []
+        deferred: List[str] = []
+        for code in ranked:
+            if len(selected) >= top_k:
+                break
+            vec = train_rets[code]
+            too_similar = False
+            for chosen in selected:
+                other = train_rets[chosen]
+                if (
+                    len(vec) >= 10
+                    and len(vec) == len(other)
+                    and float(np.std(vec)) > 0
+                    and float(np.std(other)) > 0
+                ):
+                    corr = float(np.corrcoef(vec, other)[0, 1])
+                    if corr >= max_corr:
+                        too_similar = True
+                        break
+            if too_similar:
+                deferred.append(code)
+            else:
+                selected.append(code)
+        for code in deferred:
+            if len(selected) >= top_k:
+                break
+            selected.append(code)
+        return selected
+
     def _simulate_portfolio(
         self,
         ret_mat: np.ndarray,
         weights: np.ndarray,
         cash_ratio: float,
+        market: str = "A",
     ) -> np.ndarray:
-        """Lagged rebalance simulation with explicit one-way/two-way costs.
+        """Lagged rebalance simulation with explicit buy/sell + stamp tax costs.
 
         Returns at bar ``t`` are earned by weights formed at bar ``t-1``.
         Positions are rebalanced to the frozen target every
-        ``optimizer.rebalance_every_days`` bars, charging turnover on both
-        legs. The cash sleeve earns the same risk-free rate as the solver.
+        ``optimizer.rebalance_every_days`` bars, charging ``cost_rate`` on buys
+        and ``cost_rate + sell_stamp_tax`` on sells.
         """
         if ret_mat.size == 0:
             return np.array([], dtype=float)
@@ -149,6 +304,8 @@ class TargetPortfolioOptimizer:
         current = target.copy()
         cash = cash_ratio
         rf_daily = self.risk_free / float(_TRADING_DAYS)
+        sell_rate = self.cost_rate + self._stamp_tax_for_market(market)
+        round_trip_rate = self.cost_rate + sell_rate
         daily: List[float] = []
 
         for t in range(len(ret_mat)):
@@ -162,7 +319,7 @@ class TargetPortfolioOptimizer:
                 cash = cash / scale
             if (t + 1) % max(1, self.rebalance_every) == 0:
                 turnover = float(np.abs(current - target).sum()) / 2.0
-                cost = turnover * 2.0 * self.cost_rate
+                cost = turnover * round_trip_rate
                 daily[-1] -= cost
                 current = target * (1.0 - cost)
                 cash = 1.0 - float(current.sum())
@@ -211,6 +368,19 @@ class TargetPortfolioOptimizer:
             Dict containing train-frozen allocation, in-sample and OOS
             cost-adjusted metrics, and board-lot trade tickets.
         """
+        latest_mkt = as_of_date or self.screener._get_latest_market_date(market)
+        anchor_dt = (
+            datetime.strptime(latest_mkt, "%Y-%m-%d")
+            if isinstance(latest_mkt, str) and latest_mkt
+            else datetime.now()
+        )
+        lookback_start_dt = anchor_dt - timedelta(days=365 * lookback_years)
+        lookback_start = lookback_start_dt.strftime("%Y-%m-%d")
+        train_cutoff = (
+            lookback_start_dt
+            + timedelta(days=max(60, int(365 * lookback_years * 0.7)))
+        ).strftime("%Y-%m-%d")
+
         if codes:
             candidates = {
                 str(code).strip(): {
@@ -221,13 +391,31 @@ class TargetPortfolioOptimizer:
                 for code in codes
                 if str(code).strip()
             }
+            universe_source = "explicit_codes"
+            universe_lookahead_free = True
         else:
-            half = max(2, candidate_pool_size // 2)
-            mom_pool = self.screener.screen(
-                market=market, preset="momentum_enhanced", top_n=half
+            candidates = self._select_train_window_universe(
+                market=market,
+                lookback_start=lookback_start,
+                train_cutoff=train_cutoff,
+                candidate_pool_size=candidate_pool_size,
             )
-            vol_pool = self.screener.screen(market=market, preset="low_vol", top_n=half)
-            candidates = {item["code"]: item for item in (mom_pool + vol_pool)}
+            if len(candidates) >= top_k:
+                universe_source = "train_window_olap"
+                universe_lookahead_free = True
+            else:
+                half = max(2, candidate_pool_size // 2)
+                mom_pool = self.screener.screen(
+                    market=market, preset="momentum_enhanced", top_n=half
+                )
+                vol_pool = self.screener.screen(
+                    market=market, preset="low_vol", top_n=half
+                )
+                candidates = {
+                    item["code"]: item for item in (mom_pool + vol_pool)
+                }
+                universe_source = "latest_screener_fallback"
+                universe_lookahead_free = False
 
         all_codes = list(candidates.keys())
         if len(all_codes) < top_k:
@@ -235,16 +423,6 @@ class TargetPortfolioOptimizer:
                 "success": False,
                 "message": f"Candidate pool size ({len(all_codes)}) < top_k ({top_k}).",
             }
-
-        latest_mkt = as_of_date or self.screener._get_latest_market_date(market)
-        anchor_dt = (
-            datetime.strptime(latest_mkt, "%Y-%m-%d")
-            if isinstance(latest_mkt, str) and latest_mkt
-            else datetime.now()
-        )
-        lookback_start = (anchor_dt - timedelta(days=365 * lookback_years)).strftime(
-            "%Y-%m-%d"
-        )
 
         codes_ph = ",".join("?" for _ in all_codes)
         sql = f"""
@@ -302,15 +480,15 @@ class TargetPortfolioOptimizer:
                 return np.array([], dtype=float)
             return cast(np.ndarray, np.diff(prices) / prices[:-1])
 
-        # Asset selection uses TRAIN returns only, then the list is frozen.
+        # Asset selection uses TRAIN returns only, with pairwise correlation cap.
         train_rets = {c: returns_for(train_dates, c) for c in eligible_codes}
         indiv_sharpe = {
             c: (float(self._risk(r).sharpe_ratio()) if len(r) >= 2 else float("-inf"))
             for c, r in train_rets.items()
         }
-        selected_codes = sorted(
-            eligible_codes, key=lambda c: indiv_sharpe[c], reverse=True
-        )[:top_k]
+        selected_codes = self._select_diverse_top_k(
+            eligible_codes, train_rets, indiv_sharpe, top_k
+        )
         train_mat = np.column_stack([train_rets[c] for c in selected_codes])
         oos_rets = [returns_for(oos_dates, c) for c in selected_codes]
         has_oos = bool(oos_dates) and all(len(r) >= 2 for r in oos_rets)
@@ -325,7 +503,9 @@ class TargetPortfolioOptimizer:
 
         # Drawdown budget from the TRAIN segment only; floor rounding prevents
         # rounding UP past the limit. The 75% cash cap is hard.
-        raw_returns = self._simulate_portfolio(train_mat, eq_weights, 0.0)
+        raw_returns = self._simulate_portfolio(
+            train_mat, eq_weights, 0.0, market=market
+        )
         _, raw_mdd, _, _, _ = self._eval_portfolio(raw_returns)
         cash_ratio = 0.0
         feasible = True
@@ -343,7 +523,9 @@ class TargetPortfolioOptimizer:
                 equity_scale = max(0.25, min(1.0, equity_scale))
                 cash_ratio = round(min(0.75, max(0.0, 1.0 - equity_scale)), 4)
 
-        in_sample_daily = self._simulate_portfolio(train_mat, eq_weights, cash_ratio)
+        in_sample_daily = self._simulate_portfolio(
+            train_mat, eq_weights, cash_ratio, market=market
+        )
         (
             in_cagr,
             in_mdd,
@@ -356,7 +538,9 @@ class TargetPortfolioOptimizer:
 
         oos_metrics: Optional[Dict[str, Any]] = None
         if has_oos:
-            oos_daily = self._simulate_portfolio(oos_mat, eq_weights, cash_ratio)
+            oos_daily = self._simulate_portfolio(
+                oos_mat, eq_weights, cash_ratio, market=market
+            )
             o_cagr, o_mdd, o_sharpe, _, _ = self._eval_portfolio(oos_daily)
             oos_metrics = {
                 "cagr": round(o_cagr, 4),
@@ -369,11 +553,10 @@ class TargetPortfolioOptimizer:
 
         holdings = []
         trade_tickets = []
-        base_lot = int(cfg_get("alpha_momentum.lot_size", 100))
         market_lot = int(
             cfg_get(
                 f"lot_sizes.{market}",
-                base_lot if market in ("A", "FUND") else 1,
+                lot_size_for_market(market),
             )
         )
         lot_size = max(1, market_lot)
@@ -426,6 +609,13 @@ class TargetPortfolioOptimizer:
                 "risk_free_rate": self.risk_free,
                 "sector_cap": self.sector_cap,
                 "cost_rate_one_way": self.cost_rate,
+                "sell_stamp_tax": self._stamp_tax_for_market(market),
+                "universe_source": universe_source,
+                "universe_lookahead_free": universe_lookahead_free,
+                "train_period": f"{train_dates[0]}~{train_dates[-1]}",
+                "oos_period": (
+                    f"{oos_dates[0]}~{oos_dates[-1]}" if oos_dates else ""
+                ),
             },
             "performance": {
                 "in_sample_cagr": round(in_cagr, 4),
@@ -443,6 +633,7 @@ class TargetPortfolioOptimizer:
                 "feasible": bool(feasible),
                 "cost_adjusted": True,
                 "execution_lag_bars": 1,
+                "universe_lookahead_free": universe_lookahead_free,
                 "backtest_years": round(in_years, 1),
             },
             "allocation": {

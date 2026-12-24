@@ -260,6 +260,11 @@ class TestPortfolioBuilder:
         weights = {position.code: position.weight for position in portfolio.positions}
         assert weights["AAA"] == pytest.approx(0.8, abs=1e-3)
         assert weights["BBB"] == pytest.approx(0.2, abs=1e-3)
+        invested_ratio = (
+            sum(p.shares * p.current_price for p in portfolio.positions)
+            / portfolio.capital
+        )
+        assert invested_ratio == pytest.approx(sum(weights.values()), abs=1e-3)
 
     @patch("portfolio.builder.ensure_symbol_analysis_ready")
     @patch("portfolio.builder.PortfolioBuilder._get_stock_info")
@@ -295,6 +300,29 @@ class TestPortfolioBuilder:
         )
         total_weight = sum(position.weight for position in portfolio.positions)
         assert total_weight == pytest.approx(0.4, abs=1e-3)
+
+
+    @patch("portfolio.builder.ensure_symbol_analysis_ready")
+    @patch("portfolio.builder.PortfolioBuilder._get_stock_info")
+    @patch("portfolio.builder.get_kline")
+    @patch("strategies.aggregator.StrategyAggregator.analyze_all")
+    def test_add_from_strategy_cached_only_skips_sync(
+        self,
+        mock_analyze_all,
+        mock_get_kline,
+        mock_get_stock_info,
+        mock_ready,
+    ):
+        mock_analyze_all.return_value = {"final_score": 75}
+        mock_get_kline.return_value = [{"close": 25.0}]
+        mock_get_stock_info.return_value = {"name": "CachedStock"}
+
+        from portfolio.builder import PortfolioBuilder
+
+        builder = PortfolioBuilder("Offline", capital=100000)
+        builder.add_from_strategy("600519", "A", cached_only=True)
+        mock_ready.assert_not_called()
+        mock_get_stock_info.assert_called_once_with("600519", "A", cached_only=True)
 
 
 class TestRebalancer:
@@ -369,4 +397,33 @@ class TestRebalancer:
         summary = portfolio.summary()
         assert "Trade Execution Orders" in summary
         assert "PingAn" in summary
+
+
+class TestAlphaMomentumBacktestPit:
+    def test_load_fundamentals_respects_publish_date(self, tmp_path):
+        from data_engine.duckdb_engine import DuckDBEngine
+        from portfolio.backtest_engine import AlphaMomentumBacktest
+
+        engine = DuckDBEngine(str(tmp_path / "bt_pit.duckdb"))
+        engine.upsert_named(
+            "factor_snapshot",
+            [
+                {
+                    "market": "A",
+                    "code": "600519",
+                    "date": "2025-12-31",
+                    "publish_date": "2026-04-20",
+                    "pe_ttm": 22.0,
+                    "eps": 50.0,
+                }
+            ],
+            ["market", "code", "date"],
+        )
+        bt = AlphaMomentumBacktest(market="A")
+        conn = engine._conn()
+        before = bt._load_fundamentals_as_of(["600519"], "2026-03-31", conn)
+        after = bt._load_fundamentals_as_of(["600519"], "2026-04-30", conn)
+        assert "600519" not in before
+        assert "600519" in after
+        assert after["600519"]["eps"] == 50.0
 

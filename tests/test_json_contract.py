@@ -93,3 +93,43 @@ def test_removed_redundant_commands_rejected():
             pytest.raises(SystemExit),
         ):
             run.main()
+
+
+def test_json_stdout_purity_daily_check(capsys):
+    import run
+
+    mock_regime = {
+        "market": "A",
+        "posture": "neutral",
+        "posture_label": "中性",
+        "score": 52.0,
+        "risk_budget": 0.6,
+        "new_positions_allowed": True,
+    }
+    with (
+        patch("commands.scheduler.cfg_get", return_value=["600519"]),
+        patch("commands.scheduler.is_api_limit_exhausted", return_value=False),
+        patch("commands.scheduler._safe_market_regime", return_value=mock_regime),
+        patch("tracker.list_trackings", return_value=[]),
+        patch("tracker.check_trackings", return_value=[]),
+        patch("thesis_memory.check_active_theses", return_value=[]),
+        patch(
+            "advisor.diagnosis.StockDiagnosis.full_report",
+            return_value={
+                "final_decision": {"signal": "HOLD", "adjusted_score": 55.0},
+                "technical": {"current_price": 1500.0},
+                "confidence": {"level": "medium"},
+            },
+        ),
+        patch("commands._common.save_report"),
+        patch.object(
+            sys, "argv", ["run.py", "daily-check", "--skip-sync", "--json"]
+        ),
+    ):
+        run.main()
+
+    out = capsys.readouterr().out.strip()
+    parsed = json.loads(out)
+    assert parsed["market"] == "A"
+    assert parsed["watchlist"][0]["code"] == "600519"
+    assert parsed["regime"]["risk_budget"] == 0.6

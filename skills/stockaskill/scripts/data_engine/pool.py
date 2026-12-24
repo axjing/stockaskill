@@ -1,8 +1,6 @@
 """Core data engine: pool module."""
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -17,73 +15,18 @@ from utils import (
 from data_engine.config import (
     _akshare_lock,
     _api_call,
+    _baostock_lock,
+    _bs_iter_with_timeout,
+    _bs_query_with_timeout,
     _cache,
     _is_etf_market,
+    _reset_baostock_session,
     _try_akshare,
     _try_baostock,
 )
 from data_engine.kline import get_kline
 
 logger = logging.getLogger(__name__)
-
-
-_BAOSTOCK_QUERY_TIMEOUT = 30  # seconds, per query
-
-
-def _bs_query_with_timeout(bs, method_name: str, *args, **kwargs):
-    """Run a Baostock query call in a thread with a timeout.
-
-
-    Returns the query result on success, raises TimeoutError on timeout,
-
-    or re-raises the original exception on failure.
-
-    """
-
-    def _do_query():
-
-        return getattr(bs, method_name)(*args, **kwargs)
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(_do_query)
-
-        try:
-            return future.result(timeout=_BAOSTOCK_QUERY_TIMEOUT)
-
-        except FuturesTimeout:
-            raise TimeoutError(
-                f"Baostock {method_name} timed out after {_BAOSTOCK_QUERY_TIMEOUT}s"
-            )
-
-
-def _bs_iter_with_timeout(rs, label: str):
-    """Iterate Baostock ResultSet rows with a per-row timeout."""
-
-    while rs.error_code == "0":
-
-        def _next_row():
-
-            if rs.next():
-                return rs.get_row_data()
-
-            return None  # end of data
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(_next_row)
-
-            try:
-                row = future.result(timeout=_BAOSTOCK_QUERY_TIMEOUT)
-
-            except FuturesTimeout:
-                raise TimeoutError(
-                    f"Baostock {label} row iteration timed out after "
-                    f"{_BAOSTOCK_QUERY_TIMEOUT}s"
-                )
-
-        if row is None:
-            break
-
-        yield row
 
 
 def get_stock_pool(
@@ -337,8 +280,24 @@ def _refresh_stock_pool(market: str) -> None:
             df = _fetch_a_stock_pool(ak)
 
             if df is not None and not df.empty:
-                has_limited = (
-                    df["industry"].eq("").all() or df["list_date"].eq("").all()
+                cached_pool = {
+                    str(r.get("code", "")): r
+                    for r in _cache.get_stock_pool("A", include_inactive=True)
+                    if r.get("code")
+                }
+                missing_list = sum(
+                    1
+                    for _, row in df.iterrows()
+                    if not str(row.get("list_date", "") or "").strip()
+                    and not str(
+                        cached_pool.get(str(row.get("code", "")), {}).get(
+                            "list_date", ""
+                        )
+                        or ""
+                    ).strip()
+                )
+                has_limited = df["industry"].eq("").all() or (
+                    missing_list > max(50, int(len(df) * 0.1))
                 )
 
                 if has_limited:
@@ -545,52 +504,47 @@ def _fetch_a_stock_pool_baostock() -> Optional[pd.DataFrame]:
         return None
 
     try:
-        rs = _bs_query_with_timeout(bs, "query_stock_basic")
+        with _baostock_lock:
+            rs = _bs_query_with_timeout(bs, "query_stock_basic")
 
-        rows = []
+            rows = []
 
-        for row in _bs_iter_with_timeout(rs, "query_stock_basic"):
-            if row[4] == "1" and row[5] == "1":
-                code = row[0]
+            for row in _bs_iter_with_timeout(rs, "query_stock_basic"):
+                if row[4] == "1" and row[5] == "1":
+                    code = row[0]
 
-                if code.startswith(("sh.", "sz.", "bj.")):
-                    code = code[3:]
+                    if code.startswith(("sh.", "sz.", "bj.")):
+                        code = code[3:]
 
-                rows.append(
-                    {
-                        "code": code,
-                        "name": row[1],
-                        "industry": "",
-                        "sector": "",
-                        "list_date": str(row[2]).strip(),
-                        "total_market_cap": 0.0,
-                    }
-                )
+                    rows.append(
+                        {
+                            "code": code,
+                            "name": row[1],
+                            "industry": "",
+                            "sector": "",
+                            "list_date": str(row[2]).strip(),
+                            "total_market_cap": 0.0,
+                        }
+                    )
 
-        if rows:
-            print(f"Fetch A-share pool via Baostock ({len(rows)} stocks)")
+            if rows:
+                print(f"Fetch A-share pool via Baostock ({len(rows)} stocks)")
 
-            return pd.DataFrame(rows)
+                return pd.DataFrame(rows)
 
-        return None
+            return None
 
     except TimeoutError as exc:
         print(f"[WARN] Baostock pool query timed out: {exc}")
+        _reset_baostock_session()
 
         return None
 
     except Exception as exc:
         print(f"Baostock pool fetch failed: {exc}")
+        _reset_baostock_session()
 
         return None
-
-    finally:
-        try:
-            with _suppress_output():
-                bs.logout()
-
-        except Exception:
-            pass
 
 
 def _enrich_a_pool_from_baostock(df: pd.DataFrame) -> pd.DataFrame:
@@ -713,13 +667,6 @@ def _enrich_a_pool_from_baostock(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["total_market_cap"] = df["total_market_cap"].fillna(0).astype(float)
 
-    try:
-        with _suppress_output():
-            bs.logout()
-
-    except Exception:
-        pass
-
     return df
 
 
@@ -732,28 +679,27 @@ def _backfill_pool_metadata_from_bs(df: pd.DataFrame) -> pd.DataFrame:
         return df
 
     try:
-        rs = bs.query_stock_basic()
+        with _baostock_lock:
+            rs = _bs_query_with_timeout(bs, "query_stock_basic")
 
-        meta_map: Dict[str, Dict[str, str]] = {}
+            meta_map: Dict[str, Dict[str, str]] = {}
 
-        while rs.error_code == "0" and rs.next():
-            row = rs.get_row_data()
+            for row in _bs_iter_with_timeout(rs, "query_stock_basic"):
+                code = row[0]
 
-            code = row[0]
+                if code.startswith("sh."):
+                    code = code[3:]
 
-            if code.startswith("sh."):
-                code = code[3:]
+                elif code.startswith("sz."):
+                    code = code[3:]
 
-            elif code.startswith("sz."):
-                code = code[3:]
+                elif code.startswith("bj."):
+                    code = code[3:]
 
-            elif code.startswith("bj."):
-                code = code[3:]
-
-            meta_map[code] = {
-                "industry": "",
-                "list_date": str(row[2]).strip(),
-            }
+                meta_map[code] = {
+                    "industry": "",
+                    "list_date": str(row[2]).strip(),
+                }
 
         has_changes = False
 
@@ -780,16 +726,9 @@ def _backfill_pool_metadata_from_bs(df: pd.DataFrame) -> pd.DataFrame:
 
     except Exception as exc:
         print(f"Baostock pool metadata backfill failed: {exc}")
+        _reset_baostock_session()
 
         return df
-
-    finally:
-        try:
-            with _suppress_output():
-                bs.logout()
-
-        except Exception:
-            pass
 
 
 def _fetch_a_stock_profile_metadata(code: str) -> Dict[str, str]:
@@ -875,22 +814,13 @@ def _normalize_cross_market_pool_row(
         or ""
     ).strip()
     mcap = safe_float(
-        row.get("market_cap")
-        or row.get("total_market_cap")
-        or row.get("总市值")
-        or 0
+        row.get("market_cap") or row.get("total_market_cap") or row.get("总市值") or 0
     )
     industry = str(
-        row.get("industry")
-        or row.get("所属行业")
-        or row.get("行业")
-        or ""
+        row.get("industry") or row.get("所属行业") or row.get("行业") or ""
     ).strip()
     sector = str(
-        row.get("sector")
-        or row.get("所属市场")
-        or row.get("地区")
-        or ""
+        row.get("sector") or row.get("所属市场") or row.get("地区") or ""
     ).strip()
     list_date = str(row.get("list_date") or row.get("上市日期") or "").strip()
 

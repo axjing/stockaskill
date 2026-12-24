@@ -407,3 +407,41 @@ class TestDataQualityRepair:
         assert result["failed_count"] == 1
         assert result["skipped_quota"] == 1
         assert result["repaired_count"] == 0
+
+    def test_gem_star_20pct_limit_not_flagged_implausible(self, cache):
+        _seed_prices(
+            cache,
+            "300001",
+            250,
+            close_at=lambda i: 11.8 if i == 240 else 10.0,
+        )
+        _fresh_report(cache, "300001")
+        with patch("data_engine.data_quality.get_cache", return_value=cache):
+            result = run_data_quality_check(market="A", codes=["300001"])
+        assert result["symbols"][0]["severity"] == "ok"
+        assert "implausible_return" not in result["symbols"][0]["issues"]
+
+    def test_kline_gap_repair_uses_incremental_without_force_full(self, cache):
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        stale_end = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
+        cache.upsert_trade_calendar([{"market": "A", "date": yesterday, "is_open": 1}])
+        _seed_prices(cache, "600000", 250, end_date=stale_end)
+        _fresh_report(cache, "600000")
+        calls = []
+
+        def fake_kline(code, market, days=0, force_refresh=False, full_history=False):
+            calls.append((force_refresh, full_history))
+            _seed_prices(cache, code, 250, end_date=yesterday)
+            return []
+
+        with (
+            patch("data_engine.data_quality.get_cache", return_value=cache),
+            patch("data_engine.data_quality.get_kline", side_effect=fake_kline),
+        ):
+            result = run_data_quality_repair(
+                market="A",
+                codes=["600000"],
+                data_kinds=("history",),
+            )
+        assert result["repaired_count"] == 1
+        assert calls == [(False, False)]

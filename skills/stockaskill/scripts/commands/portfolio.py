@@ -27,6 +27,9 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
         top_k = getattr(args, "top_k", 5)
         years = getattr(args, "years", 3)
         capital = float(getattr(args, "capital", 1000000.0) or 1000000.0)
+        track = bool(getattr(args, "track", False))
+        codes_raw = str(getattr(args, "codes", "") or "")
+        explicit_codes = [c.strip() for c in codes_raw.split(",") if c.strip()] or None
         if not is_json:
             print(
                 f"Optimizing portfolio via SLSQP "
@@ -45,11 +48,17 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
             market=market,
             lookback_years=years,
             capital=capital,
+            codes=explicit_codes,
         )
         perf = result.get("performance", {})
+        crit = result.get("target_criteria", {})
         status_text = "YES" if perf.get("target_met") else "NO (Closest Frontier)"
         if not is_json:
             print(f"  Target Met: {status_text}")
+            print(
+                f"  Universe: {crit.get('universe_source', 'unknown')} "
+                f"(lookahead_free={crit.get('universe_lookahead_free', False)})"
+            )
             print(f"  Verified CAGR: {perf.get('cagr', 0) * 100:.2f}%")
             print(f"  Max Drawdown: {perf.get('max_drawdown', 0) * 100:.2f}%")
             print(f"  Sharpe Ratio: {perf.get('sharpe', 0):.2f}")
@@ -79,6 +88,23 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
                         f"{t['shares']} shares @ {t['price']:.2f} "
                         f"(Amount: {t['amount']:,.0f})"
                     )
+        tickets = result.get("trade_tickets", [])
+        if track and tickets:
+            from tracker import start_tracking
+
+            for t in tickets:
+                tr = start_tracking(
+                    t["code"],
+                    market=market,
+                    entry_price=t["price"],
+                    notes="Auto-tracked from portfolio --optimize",
+                )
+                t["tracking_id"] = tr.get("tracking_id")
+            if not is_json:
+                print(
+                    f"\n  Auto-registered {len(tickets)} positions "
+                    "into active tracking."
+                )
         report_name = f"portfolio_optimize_{market}"
         _save_report(
             report_name,
@@ -114,9 +140,25 @@ def cmd_portfolio(args: argparse.Namespace) -> None:
         for c in codes:
             builder.add_from_strategy(c, market, cached_only=True)
         portfolio = builder.build(
-            capital_fraction=float(regime.get("risk_budget", 1.0) or 1.0)
+            capital_fraction=float(regime.get("risk_budget", 1.0) or 1.0),
+            cached_only=True,
         )
         print(portfolio.summary())
+
+        if getattr(args, "track", False) and portfolio.positions:
+            from tracker import start_tracking
+
+            for ticket in portfolio.trade_ticket():
+                start_tracking(
+                    ticket["code"],
+                    market=market,
+                    entry_price=ticket["price"],
+                    notes="Auto-tracked from portfolio --codes",
+                )
+            print(
+                f"  Auto-registered {len(portfolio.positions)} positions "
+                "into active tracking."
+            )
 
         positions_data = []
         for p in portfolio.positions:

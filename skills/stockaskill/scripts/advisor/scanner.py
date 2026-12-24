@@ -44,8 +44,8 @@ class MarketScanner:
             market: Market identifier (A/HK/US/FUND).
             top_n: Number of results.
             sector: Optional sector filter.
-            min_mcap: Minimum market cap filter.
-            max_mcap: Maximum market cap filter.
+            min_mcap: Minimum market cap filter in yuan.
+            max_mcap: Maximum market cap filter in yuan.
             max_candidates: Max stocks to evaluate (0=auto, default 200).
 
         Returns:

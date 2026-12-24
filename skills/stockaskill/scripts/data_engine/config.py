@@ -1,8 +1,11 @@
 """Core data engine: AKShare (Sina primary) with caching and fallbacks."""
 
+import atexit
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any, Dict, Optional
 
 from cache import get_cache
@@ -13,12 +16,33 @@ from utils import (  # noqa: E402
 )
 
 _akshare_lock = threading.RLock()
+_baostock_lock = threading.RLock()
+_baostock_logged_in = False
 
 _cache = get_cache()
 logger = logging.getLogger(__name__)
 
 # Track whether any API limit was hit during this session
 _api_limit_exhausted = False
+
+_TRANSIENT_LIMIT_TOKENS = (
+    "429",
+    "403",
+    "too many",
+    "rate limit",
+    "throttl",
+    "remotedisconnected",
+    "remote end closed",
+    "connection aborted",
+    "connection reset",
+    "connection refused",
+    "max retries exceeded",
+    "read timed out",
+    "timed out",
+    "chunkedencodingerror",
+    "proxyerror",
+    "jsondecodeerror",
+)
 
 # Configure logging if not already configured by the caller
 if not logging.getLogger().handlers:
@@ -75,7 +99,7 @@ def _report_no_data(code: str, market: str, data_kind: str) -> None:
     if market in ("HK", "US"):
         sources = "AKShare -> yfinance"
     else:
-        sources = "AKShare -> baostock -> efinance"
+        sources = "baostock -> AKShare -> efinance"
     logger.warning(
         "No %s data for %s (%s). All sources exhausted (%s). "
         "Retry with 'sync %s --market %s' when network is available.",
@@ -91,6 +115,12 @@ def _report_no_data(code: str, market: str, data_kind: str) -> None:
 # -- Retry / rate-limit decorator -------------------------------------------
 
 
+def _is_rate_limit_or_disconnect(exc: BaseException) -> bool:
+    """Return True when *exc* looks like upstream throttling or a dropped link."""
+    err_str = str(exc).lower()
+    return any(token in err_str for token in _TRANSIENT_LIMIT_TOKENS)
+
+
 def _api_call(api_name: str):
     """Decorator: retry with exponential backoff + rate-limit detection.
 
@@ -99,13 +129,13 @@ def _api_call(api_name: str):
     and prints a warning before re-raising. Callers should catch the exception
     and fall back to cached data.
     """
-    # Cache config values at decorator definition time (never change at runtime).
     _retry_max = cfg_get("retry_max", 3)
     _retry_base = cfg_get("retry_base", 2)
     _interval = cfg_get("request_interval", [0.5, 2.0])
     _mul = cfg_get("retry_backoff_multiplier", 2)
     _cap = cfg_get("retry_max_delay", 30)
     _daily_api_limit = cfg_get("daily_api_limit", 500)
+    _bs_interval = float(cfg_get("baostock_request_interval", 0.1) or 0.1)
 
     def decorator(func):
         def wrapper(*args, **kwargs):
@@ -117,19 +147,18 @@ def _api_call(api_name: str):
                     f"Daily API limit reached ({_daily_api_limit}) for {api_name}"
                 )
             last_exc: Exception | None = None
+            sleep_step = _bs_interval if api_name == "kline_bs" else _interval[0]
             for attempt in range(_retry_max):
                 try:
-                    time.sleep(_interval[0])
+                    if sleep_step > 0:
+                        time.sleep(sleep_step)
                     result = func(*args, **kwargs)
                     return result
                 except Exception as exc:
                     last_exc = exc
-                    err_str = str(exc).lower()
-                    # Detect upstream rate-limit signals
-                    is_rate_limited = any(
-                        token in err_str
-                        for token in ("429", "too many", "rate limit", "throttl")
-                    )
+                    if api_name == "kline_bs":
+                        _reset_baostock_session(force_close=True)
+                    is_rate_limited = _is_rate_limit_or_disconnect(exc)
                     if is_rate_limited and attempt == _retry_max - 1:
                         _api_limit_exhausted = True
                         source_name = {
@@ -138,6 +167,8 @@ def _api_call(api_name: str):
                             "kline_bs": "Baostock",
                             "kline_yf": "yfinance",
                             "fundamentals": "AKShare/Sina",
+                            "fundamentals_ths": "AKShare/THS",
+                            "fundamentals_hk": "AKShare/EastMoney",
                             "fundamentals_yf": "yfinance",
                             "market_index": "AKShare/Sina",
                             "stock_pool_a": "AKShare/EastMoney",
@@ -146,7 +177,7 @@ def _api_call(api_name: str):
                             "fund_pool": "AKShare/EastMoney",
                         }.get(api_name, api_name)
                         print(
-                            f"[WARN] {source_name} rate-limited. "
+                            f"[WARN] {source_name} rate-limited/disconnected. "
                             f"Falling back to alternative data source.",
                             flush=True,
                         )
@@ -208,13 +239,13 @@ def source_available(source: str) -> bool:
         return state["next_allowed"] <= time.time()
 
 
-def record_source_failure(source: str) -> None:
+def record_source_failure(source: str, immediate: bool = False) -> None:
     """Count one logical failure and open the breaker at the configured limit."""
     threshold, backoff_seconds = _breaker_config()
     state = _breaker_state(source)
     with _breaker_lock:
         state["failures"] += 1
-        if state["failures"] >= threshold:
+        if immediate or state["failures"] >= threshold:
             state["next_allowed"] = time.time() + backoff_seconds
             state["failures"] = 0
         _cache.kv_set(
@@ -256,16 +287,119 @@ def _try_efinance() -> Optional[Any]:
         return None
 
 
-def _try_baostock() -> Optional[Any]:
-    """Import baostock, return module or None."""
-    try:
-        import baostock as bs
+def _reset_baostock_session(force_close: bool = False) -> None:
+    """Safely log out or close cached Baostock socket state."""
+    global _baostock_logged_in
+    with _baostock_lock:
+        if force_close:
+            try:
+                from baostock.common import context as bs_conx
 
-        with _suppress_output():
-            bs.login()
-        return bs
-    except Exception:
-        return None
+                sock = getattr(bs_conx, "default_socket", None)
+                if sock is not None:
+                    sock.close()
+                    setattr(bs_conx, "default_socket", None)
+            except Exception:
+                pass
+            _baostock_logged_in = False
+            return
+        if _baostock_logged_in:
+            try:
+                import baostock as bs
+
+                with _suppress_output():
+                    bs.logout()
+            except Exception:
+                pass
+            _baostock_logged_in = False
+
+
+atexit.register(_reset_baostock_session)
+
+
+def _try_baostock(force_relogin: bool = False) -> Optional[Any]:
+    """Import and return an authenticated baostock module, reusing session."""
+    global _baostock_logged_in
+    with _baostock_lock:
+        try:
+            import baostock as bs
+
+            if force_relogin and _baostock_logged_in:
+                _reset_baostock_session(force_close=True)
+            if not _baostock_logged_in:
+                with _suppress_output():
+                    lg = bs.login()
+                err_code = getattr(lg, "error_code", "0")
+                if isinstance(err_code, str) and err_code != "0":
+                    return None
+                try:
+                    from baostock.common import context as bs_conx
+
+                    timeout_s = float(cfg_get("baostock_query_timeout", 30) or 30)
+                    sock = getattr(bs_conx, "default_socket", None)
+                    if sock is not None and hasattr(sock, "settimeout"):
+                        sock.settimeout(timeout_s)
+                except Exception:
+                    pass
+                _baostock_logged_in = True
+            return bs
+        except Exception:
+            _baostock_logged_in = False
+            return None
+
+
+def _bs_query_with_timeout(bs: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
+    """Run a Baostock query call under ``_baostock_lock`` with a timeout."""
+    timeout_s = float(cfg_get("baostock_query_timeout", 30) or 30)
+
+    def _do_query():
+        return getattr(bs, method_name)(*args, **kwargs)
+
+    with _baostock_lock:
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(_do_query)
+        try:
+            result = future.result(timeout=timeout_s)
+            pool.shutdown(wait=True)
+            return result
+        except FuturesTimeout:
+            _reset_baostock_session(force_close=True)
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise TimeoutError(f"Baostock {method_name} timed out after {timeout_s}s")
+        except Exception:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+
+def _bs_iter_with_timeout(rs: Any, label: str):
+    """Iterate Baostock ResultSet rows under ``_baostock_lock`` with timeout."""
+    timeout_s = float(cfg_get("baostock_query_timeout", 30) or 30)
+    with _baostock_lock:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            while rs.error_code == "0":
+
+                def _next_row():
+                    if rs.next():
+                        return rs.get_row_data()
+                    return None
+
+                future = pool.submit(_next_row)
+                try:
+                    row = future.result(timeout=timeout_s)
+                except FuturesTimeout:
+                    _reset_baostock_session(force_close=True)
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise TimeoutError(
+                        f"Baostock {label} row iteration timed out after {timeout_s}s"
+                    )
+                if row is None:
+                    break
+                yield row
+            pool.shutdown(wait=True)
+        except Exception:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def _try_yfinance() -> Optional[Any]:

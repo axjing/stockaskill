@@ -116,9 +116,13 @@ def ensure_market_scan_ready(
     """
     history_days = cfg_get("data_readiness.scan_history_days", 365)
     default_limit = cfg_get("scan_max_candidates", 0)
-    prefetch_limit = limit if limit else cfg_get(
-        "data_readiness.scan_prefetch_limit",
-        default_limit,
+    prefetch_limit = (
+        limit
+        if limit
+        else cfg_get(
+            "data_readiness.scan_prefetch_limit",
+            default_limit,
+        )
     )
     need_fundamentals = bool(cfg_get("data_readiness.scan_fundamentals", True))
     codes = [str(candidate.get("code", "")) for candidate in candidates if candidate]
@@ -255,8 +259,7 @@ def ensure_market_index_ready(
         "data_readiness.market_index_history_days", 1500
     )
     before = len(_cache.get_market_index(index_code, target_days))
-    if before < target_days:
-        get_market_index(index_code, target_days)
+    get_market_index(index_code, target_days)
     after = len(_cache.get_market_index(index_code, target_days))
     result = {
         "index_code": index_code,
@@ -364,9 +367,10 @@ def build_symbol_quality_summary(
     code: str,
     market: str,
     readiness: Dict[str, Any],
+    cached_only: bool = False,
 ) -> Dict[str, Any]:
     """Return confidence/provenance for a symbol-level readiness result."""
-    pool_row = _pool_row(code, market)
+    pool_row = _pool_row(code, market, cached_only=cached_only)
     completeness = float(pool_row.get("metadata_completeness", 0) or 0)
     history_ready = bool(readiness.get("history_ready"))
     fundamentals_ready = bool(
@@ -512,9 +516,14 @@ def _readiness_inputs(readiness: Dict[str, Any]) -> List[str]:
     return inputs
 
 
-def _pool_row(code: str, market: str) -> Dict[str, Any]:
+def _pool_row(
+    code: str, market: str, cached_only: bool = False
+) -> Dict[str, Any]:
     """Return the matching cached pool row for a symbol."""
-    pool = get_etf_pool() if market == "FUND" else get_stock_pool(market)
+    if cached_only:
+        pool = get_cache().get_stock_pool(market)
+    else:
+        pool = get_etf_pool() if market == "FUND" else get_stock_pool(market)
     canonical = normalize_code_for_market(code, market)
     for row in pool:
         row_code = normalize_code_for_market(str(row.get("code", "")).strip(), market)

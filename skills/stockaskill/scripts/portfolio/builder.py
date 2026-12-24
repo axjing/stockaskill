@@ -35,7 +35,8 @@ class PortfolioBuilder:
             weight: Optional manual weight (auto-computed if None).
             cached_only: Skip API calls, use only cached data.
         """
-        ensure_symbol_analysis_ready(code, market)
+        if not cached_only:
+            ensure_symbol_analysis_ready(code, market)
         from strategies.aggregator import StrategyAggregator
 
         agg = StrategyAggregator(code, market)
@@ -47,7 +48,7 @@ class PortfolioBuilder:
         kline = get_kline(code, market, days=1, cached_only=cached_only)
         current_price = kline[0].get("close", 0) if kline else 0
 
-        pool = self._get_stock_info(code, market)
+        pool = self._get_stock_info(code, market, cached_only=cached_only)
         name = pool.get("name", code) if pool else code
 
         self._candidates.append(
@@ -87,6 +88,7 @@ class PortfolioBuilder:
         method: str = "signal",
         position_method: str = "score",
         capital_fraction: float = 1.0,
+        cached_only: bool = False,
     ) -> Portfolio:
         """Build the portfolio.
 
@@ -94,6 +96,7 @@ class PortfolioBuilder:
             method: Allocation method ('equal', 'signal', 'risk_parity').
             position_method: Position sizing ('score'/'fixed' score-based rule).
             capital_fraction: Fraction of total capital to deploy.
+            cached_only: Skip network fetches during risk simulation.
 
         Returns:
             Portfolio dataclass.
@@ -111,14 +114,14 @@ class PortfolioBuilder:
                 code=cand["code"],
                 name=cand["name"],
                 market=cand["market"],
-                capital=self.capital * w,
+                capital=self.capital,
                 score=cand["score"],
                 current_price=cand["current_price"],
                 method=position_method,
-                max_weight=1.0,  # weight already applied to capital
+                max_weight=1.0,
+                target_weight=w,
             )
             if pos.shares > 0:
-                pos.weight = w
                 positions.append(pos)
 
         portfolio = Portfolio(
@@ -130,7 +133,7 @@ class PortfolioBuilder:
         # Calculate risk metrics if we have enough data
         if len(positions) >= 2:
             try:
-                returns = self._simulate_returns(positions)
+                returns = self._simulate_returns(positions, cached_only=cached_only)
                 if returns:
                     risk = RiskMetrics(returns)
                     portfolio.metrics = risk.summary()
@@ -193,12 +196,16 @@ class PortfolioBuilder:
             return [1.0 / len(scores)] * len(scores)
         return weights
 
-    def _simulate_returns(self, positions: List[Position]) -> List[float]:
+    def _simulate_returns(
+        self, positions: List[Position], cached_only: bool = False
+    ) -> List[float]:
         """Simulate portfolio returns using each position's computed weight."""
         returns_by_code: Dict[str, List[float]] = {}
         weights_by_code: Dict[str, float] = {}
         for pos in positions:
-            kline = get_kline(pos.code, pos.market, days=60)
+            kline = get_kline(
+                pos.code, pos.market, days=60, cached_only=cached_only
+            )
             if len(kline) >= 2:
                 closes = [r.get("close", 0) for r in reversed(kline)]
                 closes = [c for c in closes if c > 0]
@@ -222,9 +229,16 @@ class PortfolioBuilder:
         return portfolio_returns
 
     @staticmethod
-    def _get_stock_info(code: str, market: str) -> Optional[Dict[str, Any]]:
+    def _get_stock_info(
+        code: str, market: str, cached_only: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """Get stock info from cached pool."""
-        from data_engine import get_stock_pool
+        if cached_only:
+            from cache import get_cache
 
-        pool = get_stock_pool(market)
+            pool = get_cache().get_stock_pool(market)
+        else:
+            from data_engine import get_stock_pool
+
+            pool = get_stock_pool(market)
         return next((s for s in pool if s["code"] == code), None)

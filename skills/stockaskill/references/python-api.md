@@ -80,10 +80,9 @@ scripts/
 ├── models.py              # Data classes (StockInfo, KlineData, etc.)
 ├── utils.py               # Code normalization, market detection
 ├── run.py                 # CLI entry point
-├── backtest_enhanced.py   # Enhanced core-satellite backtest
-├── factors/               # 7-factor analysis modules
-├── strategies/            # 6 quantitative strategies
-├── portfolio/             # Portfolio management (builder, allocator, risk)
+├── factors/               # Multi-factor analysis modules
+├── strategies/            # Quantitative strategies
+├── portfolio/             # Portfolio management (builder, allocator, risk, backtest_engine)
 ├── sentiment/             # Market sentiment aggregation
 ├── advisor/               # Smart advisory (diagnosis, scanner)
 └── tools/                 # Utilities

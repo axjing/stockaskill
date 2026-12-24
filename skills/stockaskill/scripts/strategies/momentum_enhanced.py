@@ -47,10 +47,6 @@ class MomentumEnhancedStrategy(Strategy):
     def name(self) -> str:
         return "momentum_enhanced"
 
-    @property
-    def weight(self) -> float:
-        return 0.20
-
     def analyze(
         self, code: str, market: str = "A", cached_only: bool = False
     ) -> Dict[str, Any]:

@@ -1,6 +1,7 @@
 """Core data engine: kline module."""
 
 import logging
+import threading
 from datetime import datetime
 from typing import Any, Dict, List
 
@@ -12,9 +13,13 @@ from utils import (
 from data_engine.config import (
     _akshare_lock,
     _api_call,
+    _baostock_lock,
+    _bs_iter_with_timeout,
+    _bs_query_with_timeout,
     _is_etf_market,
+    _is_rate_limit_or_disconnect,
     _report_no_data,
-    _sina_code,
+    _reset_baostock_session,
     _try_akshare,
     _try_baostock,
     _try_efinance,
@@ -36,6 +41,13 @@ _SOURCE_BS = "kline_bs"
 _SOURCE_EM = "kline_eastmoney"
 _SOURCE_EF = "kline_ef"
 _SOURCE_YF = "kline_yf"
+
+_fetch_state = threading.local()
+
+
+def last_kline_fetch_failed() -> bool:
+    """Return True if the current thread's most recent _fetch_kline failed."""
+    return bool(getattr(_fetch_state, "failed", False))
 
 
 def get_kline(
@@ -69,9 +81,13 @@ def _fetch_kline(code: str, market: str, start: str, end: str) -> List[Dict[str,
 
     For A-shares: baostock -> AKShare/EastMoney -> efinance. Baostock is tried
     first because EastMoney (used by both AKShare and efinance) is frequently
-    blocked at the network level. HK/US use AKShare -> yfinance.
+    blocked/rate-limited. HK/US use AKShare -> yfinance.
     """
+    _fetch_state.failed = False
     result: List[Dict[str, Any]] = []
+    had_failure = False
+    clean_empty = False
+    today_cal = datetime.now().strftime("%Y-%m-%d")
 
     # -- A-shares: baostock first (EastMoney often blocked) -----------------
     if market == "A":
@@ -80,40 +96,75 @@ def _fetch_kline(code: str, market: str, start: str, end: str) -> List[Dict[str,
             if bs is not None:
                 try:
                     result = _fetch_kline_bs(code, market, start, end, bs)
+                    record_source_success(_SOURCE_BS)
                     if result:
-                        record_source_success(_SOURCE_BS)
                         return result
+                    clean_empty = True
                 except Exception as exc:
-                    record_source_failure(_SOURCE_BS)
+                    record_source_failure(
+                        _SOURCE_BS,
+                        immediate=_is_rate_limit_or_disconnect(exc),
+                    )
+                    had_failure = True
                     logger.debug(
                         "Baostock kline failed for %s: %s, trying fallback", code, exc
                     )
+            else:
+                record_source_failure(_SOURCE_BS)
+                had_failure = True
 
-        # EastMoney-backed sources share a breaker (same upstream endpoint).
-        if source_available(_SOURCE_EM):
+        # Try EastMoney only if Baostock failed/unavailable, OR if today's bar
+        # was requested and Baostock has not published today's EOD data yet.
+        should_try_em = (not clean_empty) or (end >= today_cal)
+        if should_try_em and source_available(_SOURCE_EM):
             ak = _try_akshare()
             if ak is not None:
                 try:
                     result = _fetch_kline_sina(code, market, start, end, ak)
+                    record_source_success(_SOURCE_EM)
                     if result:
-                        record_source_success(_SOURCE_EM)
                         return result
+                    clean_empty = True
                 except Exception as exc:
-                    record_source_failure(_SOURCE_EM)
+                    throttled = _is_rate_limit_or_disconnect(exc)
+                    record_source_failure(_SOURCE_EM, immediate=throttled)
+                    if throttled:
+                        # efinance shares EastMoney upstream; back off together.
+                        record_source_failure(_SOURCE_EF, immediate=True)
+                    had_failure = True
                     logger.debug("AKShare kline failed for %s: %s", code, exc)
 
-        if source_available(_SOURCE_EF):
+        # efinance shares push2his.eastmoney.com: skip if EastMoney throttled
+        # or a prior source already returned a clean empty range.
+        if (
+            not clean_empty
+            and source_available(_SOURCE_EM)
+            and source_available(_SOURCE_EF)
+        ):
             ef = _try_efinance()
             if ef is not None:
                 try:
                     result = _fetch_kline_ef(code, market, start, end, ef)
+                    record_source_success(_SOURCE_EF)
                     if result:
-                        record_source_success(_SOURCE_EF)
                         return result
+                    clean_empty = True
                 except Exception as exc:
-                    record_source_failure(_SOURCE_EF)
+                    record_source_failure(
+                        _SOURCE_EF,
+                        immediate=_is_rate_limit_or_disconnect(exc),
+                    )
+                    had_failure = True
                     logger.debug("efinance kline failed for %s: %s", code, exc)
 
+        if clean_empty:
+            return []
+        if had_failure or not (
+            source_available(_SOURCE_BS)
+            or source_available(_SOURCE_EM)
+            or source_available(_SOURCE_EF)
+        ):
+            _fetch_state.failed = True
         _report_no_data(code, market, "K-line")
         return []
 
@@ -123,11 +174,16 @@ def _fetch_kline(code: str, market: str, start: str, end: str) -> List[Dict[str,
         if ak is not None:
             try:
                 result = _fetch_kline_sina(code, market, start, end, ak)
+                record_source_success(_SOURCE_EM)
                 if result:
-                    record_source_success(_SOURCE_EM)
                     return result
+                clean_empty = True
             except Exception as exc:
-                record_source_failure(_SOURCE_EM)
+                record_source_failure(
+                    _SOURCE_EM,
+                    immediate=_is_rate_limit_or_disconnect(exc),
+                )
+                had_failure = True
                 logger.debug(
                     "AKShare kline failed for %s (%s): %s, trying fallback",
                     code,
@@ -135,17 +191,28 @@ def _fetch_kline(code: str, market: str, start: str, end: str) -> List[Dict[str,
                     exc,
                 )
 
-    if market in ("HK", "US") and source_available(_SOURCE_YF):
+    if not clean_empty and market in ("HK", "US") and source_available(_SOURCE_YF):
         yf = _try_yfinance()
         if yf is not None:
             try:
                 result = _fetch_kline_yfinance(code, market, start, end, yf)
+                record_source_success(_SOURCE_YF)
                 if result:
-                    record_source_success(_SOURCE_YF)
                     return result
+                clean_empty = True
             except Exception as exc:
-                record_source_failure(_SOURCE_YF)
+                record_source_failure(
+                    _SOURCE_YF,
+                    immediate=_is_rate_limit_or_disconnect(exc),
+                )
+                had_failure = True
                 logger.debug("yfinance kline failed for %s: %s", code, exc)
+    if clean_empty:
+        return []
+    if had_failure or not (
+        source_available(_SOURCE_EM) or source_available(_SOURCE_YF)
+    ):
+        _fetch_state.failed = True
     _report_no_data(code, market, "K-line")
     return []
 
@@ -237,49 +304,24 @@ def _normalize_kline_df(
 def _fetch_kline_sina(
     code: str, market: str, start: str, end: str, ak
 ) -> List[Dict[str, Any]]:
-    """Fetch K-line via EastMoney (date-range aware, incremental).
+    """Fetch K-line via EastMoney date-range API for A/ETF, or AKShare for HK/US.
 
-    Uses ak.stock_zh_a_hist() which accepts start_date/end_date,
-    avoiding downloading ALL history every time. Falls back to
-    stock_zh_a_daily() only when the date-range API fails.
+    Never swallows network/rate-limit exceptions or silently triggers full-history
+    downloads so the upstream circuit breaker opens immediately on throttling.
     """
     if market == "A" or _is_etf_market(market):
-        # Normalize dates to YYYYMMDD for EastMoney API
         clean_start = start.replace("-", "")
         clean_end = end.replace("-", "")
-        try:
-            with _akshare_lock:
-                df = ak.stock_zh_a_hist(
-                    symbol=code,
-                    period="daily",
-                    start_date=clean_start,
-                    end_date=clean_end,
-                    adjust="qfq",
-                )
-            if df is not None and not df.empty:
-                return _normalize_kline_df(df, code, market)
-        except Exception as exc:
-            logger.debug("EastMoney date-range kline failed for %s: %s", code, exc)
-        # Fallback: Sina daily returns all history, filter after download.
-        # Only pull when cache is empty to avoid full download on every retry.
-        sina_sym = _sina_code(code, market)
-        try:
-            with _akshare_lock:
-                df = ak.stock_zh_a_daily(
-                    symbol=sina_sym,
-                    start_date=clean_start,
-                    end_date=clean_end,
-                    adjust="qfq",
-                )
-        except Exception:
-            df = None
-        if df is not None and not df.empty and "date" in df.columns:
-            df["date"] = df["date"].astype(str)
-            dates_clean = df["date"].str.replace("-", "")
-            mask = (dates_clean >= clean_start) & (dates_clean <= clean_end)
-            df = df[mask]
-            if not df.empty:
-                return _normalize_kline_df(df, code, market)
+        with _akshare_lock:
+            df = ak.stock_zh_a_hist(
+                symbol=code,
+                period="daily",
+                start_date=clean_start,
+                end_date=clean_end,
+                adjust="qfq",
+            )
+        if df is not None and not df.empty:
+            return _normalize_kline_df(df, code, market)
         return []
     elif market == "HK":
         with _suppress_output(capture_exceptions=True):
@@ -365,7 +407,7 @@ def _fetch_kline_ef(
 def _fetch_kline_bs(
     code: str, market: str, start: str, end: str, bs
 ) -> List[Dict[str, Any]]:
-    """Fetch K-line from baostock (A-shares only)."""
+    """Fetch K-line from baostock (A-shares only) under lock and timeout."""
     if market != "A":
         return []
     # Baostock requires YYYY-MM-DD; normalize from YYYYMMDD if needed
@@ -379,33 +421,45 @@ def _fetch_kline_bs(
         prefix = "sh"
     else:
         prefix = "sz"
-    rs = bs.query_history_k_data_plus(
-        f"{prefix}.{code}",
-        "date,open,high,low,close,volume,amount",
-        start_date=start,
-        end_date=end,
-        frequency="d",
-        adjustflag="2",  # qfq (forward-adjusted) to match AKShare primary source
-    )
-    if rs.error_code != "0":
-        return []
-    rows = []
-    while rs.error_code == "0" and rs.next():
-        r = rs.get_row_data()
-        rows.append(
-            {
-                "code": code,
-                "date": r[0],
-                "open": safe_float(r[1]),
-                "high": safe_float(r[2]),
-                "low": safe_float(r[3]),
-                "close": safe_float(r[4]),
-                "volume": safe_float(r[5]),
-                "amount": safe_float(r[6]),
-                "market": market,
-            }
+
+    with _baostock_lock:
+        # Ensure session is active (a prior retry may have reset it).
+        active_bs = _try_baostock() or bs
+        if active_bs is None:
+            raise RuntimeError("Baostock login failed")
+        rs = _bs_query_with_timeout(
+            active_bs,
+            "query_history_k_data_plus",
+            f"{prefix}.{code}",
+            "date,open,high,low,close,volume,amount",
+            start_date=start,
+            end_date=end,
+            frequency="d",
+            adjustflag="2",
         )
-    return rows
+        if rs is None:
+            _reset_baostock_session()
+            raise RuntimeError("Baostock returned empty response object")
+        if rs.error_code != "0":
+            err_msg = getattr(rs, "error_msg", "")
+            _reset_baostock_session()
+            raise RuntimeError(f"Baostock error {rs.error_code}: {err_msg}")
+        rows = []
+        for r in _bs_iter_with_timeout(rs, f"kline:{code}"):
+            rows.append(
+                {
+                    "code": code,
+                    "date": r[0],
+                    "open": safe_float(r[1]),
+                    "high": safe_float(r[2]),
+                    "low": safe_float(r[3]),
+                    "close": safe_float(r[4]),
+                    "volume": safe_float(r[5]),
+                    "amount": safe_float(r[6]),
+                    "market": market,
+                }
+            )
+        return rows
 
 
 # -- Fundamentals -----------------------------------------------------------

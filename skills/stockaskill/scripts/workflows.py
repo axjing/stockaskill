@@ -38,7 +38,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="检查市场状态",
                     command=(
-                        "python stockaskill/scripts/run.py market-regime "
+                        "python skills/stockaskill/scripts/run.py market-regime "
                         f"{market}"
                     ),
                     purpose="读取 posture、risk budget 与新增仓位允许度。",
@@ -46,7 +46,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="如姿态允许则进入扫描",
                     command=(
-                        "python stockaskill/scripts/run.py screen "
+                        "python skills/stockaskill/scripts/run.py screen "
                         f"--market {market} --top {top_n}"
                     ),
                     purpose="在市场允许度合适时寻找候选标的。",
@@ -68,7 +68,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="执行主题研究",
                     command=(
-                        "python stockaskill/scripts/run.py theme-scan "
+                        "python skills/stockaskill/scripts/run.py theme-scan "
                         "<THEME> "
                         f"--market {market} --top {min(top_n, 3)}"
                     ),
@@ -77,7 +77,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="对高优先级标的做诊断",
                     command=(
-                        "python stockaskill/scripts/run.py diagnose "
+                        "python skills/stockaskill/scripts/run.py diagnose "
                         "<TOP_CODE> "
                         f"--market {market}"
                     ),
@@ -86,7 +86,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="沉淀 thesis",
                     command=(
-                        "python stockaskill/scripts/run.py thesis capture "
+                        "python skills/stockaskill/scripts/run.py thesis capture "
                         "<TOP_CODE> "
                         f"--market {market}"
                     ),
@@ -109,7 +109,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="同步单票数据",
                     command=(
-                        "python stockaskill/scripts/run.py sync symbol "
+                        "python skills/stockaskill/scripts/run.py sync symbol "
                         f"{normalized_code} --market {market}"
                     ),
                     purpose="确保本地 K 线与 fundamentals 可用。",
@@ -117,7 +117,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="基础分析",
                     command=(
-                        "python stockaskill/scripts/run.py diagnose "
+                        "python skills/stockaskill/scripts/run.py diagnose "
                         f"{normalized_code} --market {market} --level quick"
                     ),
                     purpose="查看估值、因子与策略聚合结果。",
@@ -125,7 +125,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="深度诊断",
                     command=(
-                        "python stockaskill/scripts/run.py diagnose "
+                        "python skills/stockaskill/scripts/run.py diagnose "
                         f"{normalized_code} --market {market}"
                     ),
                     purpose="输出 bull/bear/invalidation 与 confidence。",
@@ -146,7 +146,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="同步单票数据",
                     command=(
-                        "python stockaskill/scripts/run.py sync symbol "
+                        "python skills/stockaskill/scripts/run.py sync symbol "
                         f"{normalized_code} --market {market}"
                     ),
                     purpose="降低诊断阶段的数据缺口风险。",
@@ -154,7 +154,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="执行深度诊断",
                     command=(
-                        "python stockaskill/scripts/run.py diagnose "
+                        "python skills/stockaskill/scripts/run.py diagnose "
                         f"{normalized_code} --market {market}"
                     ),
                     purpose="输出最终信号、bull case、bear case 与 invalidation。",
@@ -176,7 +176,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="检查市场状态",
                     command=(
-                        "python stockaskill/scripts/run.py market-regime "
+                        "python skills/stockaskill/scripts/run.py market-regime "
                         f"{market}"
                     ),
                     purpose="确认仓位预算与新增仓位允许度。",
@@ -184,7 +184,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="同步组合候选",
                     command=(
-                        "python stockaskill/scripts/run.py sync portfolio "
+                        "python skills/stockaskill/scripts/run.py sync portfolio "
                         f"--codes {codes_arg} --market {market}"
                     ),
                     purpose="预热候选标的历史与基本面数据。",
@@ -192,7 +192,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="构建组合",
                     command=(
-                        "python stockaskill/scripts/run.py portfolio "
+                        "python skills/stockaskill/scripts/run.py portfolio "
                         f"--codes {codes_arg} --market {market} "
                         f"--capital {int(capital)}"
                     ),
@@ -216,7 +216,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="同步单票或作用域",
                     command=(
-                        "python stockaskill/scripts/run.py sync symbol "
+                        "python skills/stockaskill/scripts/run.py sync symbol "
                         f"{sample_code} --market {market}"
                     ),
                     purpose="最小化预热目标数据。",
@@ -224,7 +224,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="检查数据状态",
                     command=(
-                        "python stockaskill/scripts/run.py status data symbol "
+                        "python skills/stockaskill/scripts/run.py status data symbol "
                         f"{sample_code} --market {market}"
                     ),
                     purpose="查看 freshness、error 与 metadata 摘要。",
@@ -246,7 +246,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="运行策略回测",
                     command=(
-                        "python stockaskill/scripts/run.py backtest "
+                        "python skills/stockaskill/scripts/run.py backtest "
                         f"--market {market}"
                     ),
                     purpose="查看 CAGR、Sharpe、回撤等历史指标。",
@@ -254,7 +254,7 @@ def build_workflow_recommendation(
                 WorkflowStep(
                     title="检查当前市场状态",
                     command=(
-                        "python stockaskill/scripts/run.py market-regime "
+                        "python skills/stockaskill/scripts/run.py market-regime "
                         f"{market}"
                     ),
                     purpose="避免把历史优势直接外推到当前市场。",
@@ -274,7 +274,7 @@ def build_workflow_recommendation(
             WorkflowStep(
                 title="检查市场状态",
                 command=(
-                    "python stockaskill/scripts/run.py market-regime "
+                    "python skills/stockaskill/scripts/run.py market-regime "
                     f"{market}"
                 ),
                 purpose="读取 posture 与 risk budget。",
@@ -282,7 +282,7 @@ def build_workflow_recommendation(
             WorkflowStep(
                 title="候选扫描",
                 command=(
-                    "python stockaskill/scripts/run.py screen "
+                    "python skills/stockaskill/scripts/run.py screen "
                     f"--market {market} --top {top_n} --preset momentum_enhanced"
                 ),
                 purpose="快速拉出可读候选列表。",
@@ -290,7 +290,7 @@ def build_workflow_recommendation(
             WorkflowStep(
                 title="进一步排序",
                 command=(
-                    "python stockaskill/scripts/run.py screen "
+                    "python skills/stockaskill/scripts/run.py screen "
                     f"--market {market} --top {min(top_n, 10)} --preset deep_value"
                 ),
                 purpose="用价值风格做第二种排序对照。",
@@ -298,11 +298,11 @@ def build_workflow_recommendation(
             WorkflowStep(
                 title="逐票深度诊断",
                 command=(
-                    "python stockaskill/scripts/run.py diagnose "
+                    "python skills/stockaskill/scripts/run.py diagnose "
                     f"<TOP_CODE> --market {market}"
                 ),
                 purpose="检查 bull/bear、confidence 与失效条件。",
             ),
         ],
-        notes=["主题研究模式尚未独立实现，当前先走 screen 主路径。"],
+        notes=["先看 market-regime 决定风险预算，再用 screen 筛候选并逐票 diagnose。"],
     )

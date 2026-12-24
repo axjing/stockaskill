@@ -77,6 +77,8 @@ class AlphaMomentumBacktest:
         self.slippage = float(cfg_get("slippage", 0.001))
         self.commission = float(cfg_get("commission", 0.0003))
         self.stamp_tax = float(cfg_get("stamp_tax", 0.001))
+        self._rebalance_periods = 0
+        self._periods_with_fundamentals = 0
 
         self.mf = MomentumFactor()
         self.lf = LowVolFactor()
@@ -141,6 +143,8 @@ class AlphaMomentumBacktest:
         price_cache: Dict[str, float] = {}
         cash = self.capital
         nav: List[float] = []
+        self._rebalance_periods = 0
+        self._periods_with_fundamentals = 0
 
         windows = self._build_windows(rd)
         for wstart, wend, wrd in windows:
@@ -160,7 +164,23 @@ class AlphaMomentumBacktest:
             nav.append(total)
 
         conn.close()
-        return self._compute_metrics(nav, rd)
+        metrics = self._compute_metrics(nav, rd)
+        coverage = (
+            round(self._periods_with_fundamentals / self._rebalance_periods, 4)
+            if self._rebalance_periods > 0
+            else 0.0
+        )
+        metrics["fundamentals_coverage"] = coverage
+        warnings: List[str] = []
+        if self._rebalance_periods > 0 and coverage < 0.5:
+            warnings.append(
+                f"Historical factor_snapshot coverage is {coverage * 100:.1f}% "
+                "(<50% of rebalance periods); earlier periods skipped codes "
+                "lacking point-in-time reports."
+            )
+        if warnings:
+            metrics["warnings"] = warnings
+        return metrics
 
     # -- Loading helpers -----------------------------------------------------
 
@@ -203,8 +223,10 @@ class AlphaMomentumBacktest:
             f"pcf_ttm, dividend_yield, roe, roa, gross_margin, net_margin, "
             f"revenue_growth, profit_growth, debt_ratio, current_ratio, eps, bvps "
             f"FROM factor_snapshot "
-            f"WHERE market=? AND code IN ({placeholders}) AND date<=? "
-            f"ORDER BY code, date DESC",
+            f"WHERE market=? AND code IN ({placeholders}) "
+            f"AND COALESCE(NULLIF(publish_date, ''), date)<=? "
+            f"ORDER BY code, COALESCE(NULLIF(publish_date, ''), date) DESC, "
+            f"date DESC",
             (self.market, *codes, as_of_date),
         )
         # Pick the latest qualifying snapshot per code (DESC date ordering).
@@ -337,6 +359,9 @@ class AlphaMomentumBacktest:
             exec_date = exec_dates[0]
 
             fc = self._load_fundamentals_as_of(codes, reb_date, conn)
+            self._rebalance_periods += 1
+            if fc:
+                self._periods_with_fundamentals += 1
             scored = self._score_codes(sorted(fc.keys()), wsd, fc, reb_date)
             scored.sort(key=lambda x: x[1], reverse=True)
             selected = self._select_diversified(scored)

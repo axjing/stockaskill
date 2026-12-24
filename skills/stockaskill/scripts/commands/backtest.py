@@ -42,6 +42,8 @@ def cmd_backtest(args: argparse.Namespace) -> None:
         print(f"  Sharpe: {sharpe_val:.2f}")
         print(f"  Max Drawdown: {mdd_val * 100:.2f}%")
         print(f"  Monthly Avg: {monthly_avg:.2f}%")
+        for warn in result.get("warnings", []) or []:
+            print(f"  [WARN] {warn}")
 
         target_cagr = float(cfg_get("strategy_target.cagr", 0.18))
         if cagr_val >= target_cagr:

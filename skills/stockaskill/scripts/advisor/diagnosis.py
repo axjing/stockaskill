@@ -19,15 +19,21 @@ class StockDiagnosis:
         self.code = code
         self.market = market
 
-    def full_report(self) -> Dict[str, Any]:
+    def full_report(self, cached_only: bool = False) -> Dict[str, Any]:
         """Generate full diagnosis report.
+
+        Args:
+            cached_only: When True, skip upstream data sync and live sentiment
+                scraping and evaluate strictly from local cache.
 
         Returns:
             Dict with all analysis sections.
         """
-        readiness = ensure_symbol_analysis_ready(self.code, self.market)
+        readiness: Dict[str, Any] = {}
+        if not cached_only:
+            readiness = ensure_symbol_analysis_ready(self.code, self.market)
         # All subsequent data reads should be cached-only: ensure_symbol_analysis_ready
-        # has already synced any missing data.
+        # has already synced any missing data when cached_only is False.
         fundamentals = get_fundamentals(self.code, self.market, cached_only=True) or {}
         kline = get_kline(self.code, self.market, days=365, cached_only=True)
 
@@ -37,8 +43,12 @@ class StockDiagnosis:
         # Factor analysis
         factor_result = self._factor_analysis(cached_only=True)
 
-        # Sentiment
-        sentiment_result = self._sentiment_analysis()
+        # Sentiment (neutral cache-only fallback when offline)
+        sentiment_result = (
+            {"adjustment_factor": 1.0, "status": "cached_only_neutral"}
+            if cached_only
+            else self._sentiment_analysis()
+        )
 
         # Technical analysis
         technical_result = self._technical_analysis(kline)
@@ -57,7 +67,9 @@ class StockDiagnosis:
             sentiment_result,
             kline,
         )
-        quality = build_symbol_quality_summary(self.code, self.market, readiness)
+        quality = build_symbol_quality_summary(
+            self.code, self.market, readiness, cached_only=cached_only
+        )
         confidence_result = self._merge_confidence(
             confidence_result,
             quality.get("confidence", {}),
@@ -164,7 +176,11 @@ class StockDiagnosis:
             "valuation": "reasonable"
             if 0 < pe < 30
             else ("expensive" if pe > 0 else "unknown"),
-            "profitability": "good" if roe > 0.15 else "negative",
+            "profitability": (
+                "good"
+                if roe > 0.15
+                else ("moderate" if roe >= 0 else "negative")
+            ),
             "leverage": "safe" if debt < 0.5 else "high",
             "dividend": "paying" if dy > 0 else "none",
         }
@@ -233,7 +249,8 @@ class StockDiagnosis:
         """Generate final BUY/SELL/HOLD decision."""
         base_score = float(strategy.get("final_score", 50) or 50)
         adj_factor = float(sentiment.get("adjustment_factor", 1.0) or 1.0)
-        factor_weight = float(cfg_get("final_decision.factor_weight", 0.25) or 0.25)
+        raw_fw = cfg_get("final_decision.factor_weight", 0.0)
+        factor_weight = float(0.0 if raw_fw is None else raw_fw)
         factor_score = float(factors.get("total_score", 50) or 50)
         factor_weight = max(0.0, min(1.0, factor_weight))
 

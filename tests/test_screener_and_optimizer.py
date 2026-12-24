@@ -35,8 +35,69 @@ class TestDuckDBScreener:
         res = screener.screen(market="A", preset="momentum_enhanced", top_n=5)
         assert len(res) == 1
         assert res[0]["code"] == "600519"
-        assert res[0]["score"] == 19.0
+        assert res[0]["score"] == 69.0
+        assert res[0]["metrics"]["ret_weighted_pct"] == 19.0
         assert "ret_60d" in res[0]["metrics"]
+
+    @patch("advisor.screener_duckdb.get_cache")
+    def test_screen_min_mcap_converts_yi_to_yuan(self, mock_get_cache):
+        mock_cache = MagicMock()
+        mock_engine = MagicMock()
+        mock_engine.fetchall.side_effect = [
+            [{"max_date": "2026-10-30"}],
+            [{"max_snap": None}],
+            [{"max_date": "2026-10-30"}],
+            [{"max_snap": None}],
+            [{"max_date": "2026-10-30"}],
+            [{"max_date": "2026-10-30"}],
+            [],
+        ]
+        mock_cache.engine = mock_engine
+        mock_get_cache.return_value = mock_cache
+
+        screener = DuckDBScreener()
+        screener.screen(
+            market="A", preset="momentum_enhanced", top_n=5, min_mcap=100.0
+        )
+        last_call = mock_engine.fetchall.call_args_list[-1]
+        assert 100.0 * 1e8 in last_call[0][1]
+
+    @patch("advisor.screener_duckdb.get_cache")
+    def test_screen_bridges_to_market_scan_snapshot(self, mock_get_cache):
+        mock_cache = MagicMock()
+        mock_engine = MagicMock()
+        mock_engine.fetchall.side_effect = [
+            [{"max_date": "2026-10-30"}],
+            [{"max_snap": None}],  # factor_daily_snapshot empty
+            [{"max_date": "2026-10-30"}],
+            [{"max_snap": "2026-10-30"}],  # market_scan_snapshot fresh
+            [{"max_date": "2026-10-30"}],
+            [{"cnt": 120}],
+            [
+                {
+                    "code": "600519",
+                    "name": "贵州茅台",
+                    "sector": "消费",
+                    "industry": "白酒",
+                    "market_cap": 2e12,
+                    "latest_date": "2026-10-30",
+                    "current_price": 1800.0,
+                    "pe_ttm": 25.0,
+                    "pb": 8.0,
+                    "roe": 0.25,
+                    "f_score": 8,
+                    "score": 82.5,
+                }
+            ],
+        ]
+        mock_cache.engine = mock_engine
+        mock_get_cache.return_value = mock_cache
+
+        screener = DuckDBScreener()
+        res = screener.screen(market="A", preset="momentum_enhanced", top_n=5)
+        assert len(res) == 1
+        assert res[0]["source"] == "market_scan_snapshot"
+        assert res[0]["score"] == 82.5
 
     @patch("advisor.screener_duckdb.get_cache")
     def test_screen_low_vol(self, mock_get_cache):
@@ -360,3 +421,33 @@ class TestDuckDBScreenerRealEngine:
         assert len(res["trade_tickets"]) > 0
         for t in res["trade_tickets"]:
             assert t["shares"] % 100 == 0
+
+    def test_optimizer_train_window_universe_and_stamp_tax(self):
+        import numpy as np
+
+        opt = TargetPortfolioOptimizer()
+        ret_mat = np.full((30, 2), 0.001)
+        weights = np.array([0.5, 0.5])
+        a_daily = opt._simulate_portfolio(ret_mat, weights, 0.0, market="A")
+        fund_daily = opt._simulate_portfolio(ret_mat, weights, 0.0, market="FUND")
+        assert len(a_daily) == 30
+        assert opt._stamp_tax_for_market("A") > 0
+        assert opt._stamp_tax_for_market("FUND") == 0.0
+        assert len(fund_daily) == 30
+
+        mock_engine = MagicMock()
+        mock_engine.fetchall.return_value = [
+            {"code": "600001", "name": "S1", "sector": "金融", "pool_score": 0.2},
+            {"code": "600002", "name": "S2", "sector": "消费", "pool_score": 0.1},
+        ]
+        opt.cache = MagicMock(engine=mock_engine)
+        cands = opt._select_train_window_universe(
+            market="A",
+            lookback_start="2023-01-01",
+            train_cutoff="2025-01-01",
+            candidate_pool_size=4,
+        )
+        assert set(cands.keys()) == {"600001", "600002"}
+        query_params = mock_engine.fetchall.call_args[0][1]
+        assert query_params[1] == "2023-01-01"
+        assert query_params[2] == "2025-01-01"

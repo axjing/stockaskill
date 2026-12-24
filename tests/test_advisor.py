@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 from cache import CacheManager
 from config import load_config
 
@@ -788,6 +789,23 @@ class TestStockDiagnosis:
         assert "checks" in result
         assert result["checks"]["valuation"] == "reasonable"
         assert result["checks"]["profitability"] == "good"
+
+        mod_result = diag._fundamental_health(
+            {"pe_ttm": 15, "pb": 1.2, "roe": 0.10, "debt_ratio": 0.3}
+        )
+        assert mod_result["checks"]["profitability"] == "moderate"
+
+        neg_result = diag._fundamental_health(
+            {"pe_ttm": 15, "pb": 1.2, "roe": -0.05, "debt_ratio": 0.3}
+        )
+        assert neg_result["checks"]["profitability"] == "negative"
+
+    def test_strategy_weights_sum_to_one(self):
+        from config import strategy_weights
+
+        weights = strategy_weights()
+        assert "momentum_enhanced" in weights
+        assert sum(weights.values()) == pytest.approx(1.0, abs=1e-6)
 
     def test_risk_assessment_low_risk(self):
         from advisor.diagnosis import StockDiagnosis
